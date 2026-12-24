@@ -1,0 +1,1051 @@
+<!doctype html>
+<!--
+WRECK YARD V2  (extends the original single-file game)
+
+GAME SERVER (recommended: cheat-resistant ranking, works on mobile networks)
+ a. Supabase: run BEGIN SQL..END SQL, then BEGIN UPGRADE..END UPGRADE.
+ b. Put server.js and this file together on any Node 18+ host that supports WebSockets (one instance).
+ c. Set environment variables SUPABASE_URL, SUPABASE_ANON_KEY, SUPABASE_SERVICE_KEY, then: node server.js
+    The service key goes ONLY in the host's environment settings, never in this file.
+ d. Open the server's https address. No CFG editing is needed. Steps 3 to 5 below are not used.
+
+WITHOUT A SERVER (casual play; single player needs no setup at all)
+ 1. Create a project at supabase.com.
+ 2. SQL Editor: paste everything between BEGIN SQL and END SQL below, run it once.
+ 3. Copy the project URL and publishable (anon) key into CFG, near the start of the second script.
+ 4. Realtime settings: public channel access must be allowed (used for room-code signaling).
+ 5. Host this file on any https static host. Both players open the same address.\n    For sign-up emails, set Authentication > URL Configuration > Site URL to that address.
+
+CHANGE RECORD
+ File: this one (created from the original). No libraries added. No environment variables.
+ Original functions edited: spawn (enemy class), start (vehicle, perks), drive (power multiplier),
+   collide (damage moved to damage(); ghost check; physics unchanged), update (multiple drivers, AI),
+   drawCar (effects, labels), draw (camera, second driver), loop (guest/pause branch).
+ Untouched: size, car, thud, burst, dot, keyboard and drag controls.
+ Database: tables profiles, matches; functions start_match, join_match, submit_match.
+ Server update added: server.js, input prediction, table results, function record_result.
+ Known limits: the server cannot tell a human from a bot, or stop one person using two accounts.
+   Without a server: results come from players' devices and some networks cannot connect.
+
+BEGIN SQL
+create table public.profiles(
+  id uuid primary key references auth.users(id) on delete cascade,
+  name text not null,
+  wins int not null default 0, losses int not null default 0, kills int not null default 0,
+  best_score int not null default 0, best_wave int not null default 0,
+  pvp_wins int not null default 0, points int not null default 0
+);
+create table public.matches(
+  id uuid primary key default gen_random_uuid(),
+  host uuid not null references auth.users(id) on delete cascade,
+  guest uuid references auth.users(id) on delete cascade,
+  mode text not null check (mode in ('solo','coop','pvp')),
+  created_at timestamptz not null default now(),
+  host_won boolean, guest_won boolean, settled boolean not null default false
+);
+alter table public.profiles enable row level security;
+alter table public.matches enable row level security;
+create policy "anyone reads rankings" on public.profiles for select using (true);
+-- no write policies: the only way to change data is through the functions below
+revoke all on public.profiles, public.matches from anon, authenticated;
+grant select on public.profiles to anon, authenticated;
+
+create function public.ensure_profile() returns void language sql security definer set search_path = '' as $$
+  insert into public.profiles(id,name)
+  values (auth.uid(), coalesce(nullif(left(btrim(auth.jwt()->'user_metadata'->>'name'),16),''),'Driver'))
+  on conflict (id) do nothing;
+$$;
+
+create function public.start_match(p_mode text) returns uuid language plpgsql security definer set search_path = '' as $$
+declare v uuid;
+begin
+  if auth.uid() is null then raise exception 'sign in first'; end if;
+  if (select count(*) from public.matches where host=auth.uid() and created_at > now()-interval '1 hour') >= 120 then
+    raise exception 'too many matches, try later'; end if;
+  perform public.ensure_profile();
+  insert into public.matches(host,mode) values (auth.uid(),p_mode) returning id into v;
+  return v;
+end $$;
+
+create function public.join_match(p_match uuid) returns void language plpgsql security definer set search_path = '' as $$
+begin
+  if auth.uid() is null then raise exception 'sign in first'; end if;
+  perform public.ensure_profile();
+  update public.matches set guest=auth.uid()
+   where id=p_match and mode<>'solo' and host<>auth.uid() and (guest is null or guest=auth.uid());
+  if not found then raise exception 'cannot join match'; end if;
+end $$;
+
+create function public.submit_match(p_match uuid, p_score int, p_wave int, p_kills int, p_won boolean)
+returns void language plpgsql security definer set search_path = '' as $$
+declare m public.matches; is_host boolean; age numeric; cars int; won boolean;
+begin
+  select * into m from public.matches where id=p_match for update;
+  if m.id is null or auth.uid() is null or (auth.uid()<>m.host and auth.uid() is distinct from m.guest) then
+    raise exception 'not your match'; end if;
+  is_host := auth.uid()=m.host;
+  if (is_host and m.host_won is not null) or (not is_host and m.guest_won is not null) then
+    raise exception 'already submitted'; end if;
+  age := extract(epoch from now()-m.created_at);
+  if p_wave is null or p_kills is null or p_score is null or p_won is null
+     or p_wave<1 or p_wave>100 or age>21600 or age<(p_wave-1)*2 then raise exception 'implausible result'; end if;
+  cars := p_wave*(p_wave+3)/2;   -- most cars that can have spawned by this wave
+  if p_kills<0 or p_kills>cars or p_score<0 or p_score>cars*(420+24*p_wave) then raise exception 'implausible result'; end if;
+
+  if is_host then update public.matches set host_won=p_won where id=m.id;
+  else update public.matches set guest_won=p_won where id=m.id; end if;
+
+  won := m.mode<>'pvp' and p_wave>=4;   -- solo and co-op: a win is clearing 3 waves
+  update public.profiles set
+    kills=kills+p_kills, best_score=greatest(best_score,p_score), best_wave=greatest(best_wave,p_wave),
+    wins=wins+won::int, losses=losses+(m.mode<>'pvp' and not won)::int,
+    points=points+(p_wave-1)*10+p_kills*2+(case when won then 25 else 0 end)
+  where id=auth.uid();
+
+  -- PvP wins need two different accounts whose reports agree
+  select * into m from public.matches where id=p_match;
+  if m.mode='pvp' and not m.settled and m.guest is not null and m.host_won is not null and m.guest_won is not null then
+    update public.matches set settled=true where id=m.id;
+    if m.host_won <> m.guest_won then
+      update public.profiles set wins=wins+1, pvp_wins=pvp_wins+1, points=points+50
+        where id=case when m.host_won then m.host else m.guest end;
+      update public.profiles set losses=losses+1
+        where id=case when m.host_won then m.guest else m.host end;
+    end if;
+  end if;
+end $$;
+
+revoke execute on function public.ensure_profile(), public.start_match(text), public.join_match(uuid),
+  public.submit_match(uuid,int,int,int,boolean) from public, anon, authenticated;
+grant execute on function public.start_match(text), public.join_match(uuid),
+  public.submit_match(uuid,int,int,int,boolean) to authenticated;
+END SQL
+
+BEGIN UPGRADE
+-- Only the game server may record results from now on.
+revoke execute on function public.start_match(text), public.join_match(uuid),
+  public.submit_match(uuid,int,int,int,boolean) from public, anon, authenticated;
+
+create table if not exists public.results(
+  match uuid not null, player uuid not null references auth.users(id) on delete cascade,
+  mode text not null, score int not null, wave int not null, kills int not null, won boolean not null,
+  created_at timestamptz not null default now(),
+  primary key (match, player)          -- one reward per player per match
+);
+alter table public.results enable row level security;
+revoke all on public.results from anon, authenticated;
+
+create or replace function public.record_result(p_match uuid, p_user uuid, p_name text, p_mode text,
+  p_score int, p_wave int, p_kills int, p_won boolean)
+returns void language plpgsql security definer set search_path = '' as $$
+begin
+  insert into public.results(match,player,mode,score,wave,kills,won)
+  values (p_match,p_user,p_mode,p_score,p_wave,p_kills,p_won) on conflict do nothing;
+  if not found then return; end if;
+  insert into public.profiles(id,name) values (p_user, coalesce(nullif(left(btrim(p_name),16),''),'Driver'))
+  on conflict (id) do nothing;
+  update public.profiles set
+    kills=kills+p_kills, best_score=greatest(best_score,p_score), best_wave=greatest(best_wave,p_wave),
+    wins=wins+p_won::int, losses=losses+(not p_won)::int,
+    pvp_wins=pvp_wins+(p_mode='pvp' and p_won)::int,
+    points=points+(p_wave-1)*10+p_kills*2+(case when not p_won then 0 when p_mode='pvp' then 50 else 25 end)
+  where id=p_user;
+end $$;
+
+revoke execute on function public.record_result(uuid,uuid,text,text,int,int,int,boolean) from public, anon, authenticated;
+grant execute on function public.record_result(uuid,uuid,text,text,int,int,int,boolean) to service_role;
+END UPGRADE
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Wreck Yard</title>
+<meta name="claude:search" content="A top-down demolition derby game. Drag or use arrow keys to drive, ram rival cars, and survive waves on a dirt arena.">
+<link href="https://fonts.googleapis.com/css2?family=Bungee&display=swap" rel="stylesheet">
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#b98252}
+:root{box-sizing:border-box;padding:env(safe-area-inset-top,0) 0 env(safe-area-inset-bottom,0)}
+body{font-family:Bungee,Impact,sans-serif;color:#fff6e3;touch-action:none;user-select:none;-webkit-user-select:none}
+canvas{display:block;width:100%;height:100%}
+#hud{position:fixed;top:calc(12px + env(safe-area-inset-top,0px));left:12px;right:12px;display:flex;justify-content:space-between;pointer-events:none;text-shadow:2px 2px 0 #3a2418}
+#bar{width:42vw;max-width:220px;height:14px;border:3px solid #3a2418;background:#6b4630;margin-top:4px}
+#fill{height:100%;width:100%}
+#score{font-size:28px;text-align:right}
+#menu{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:24px;background:#3a2418d9}
+#menu h1{font-size:clamp(36px,11vw,72px);margin:0;color:#ffc53d}
+#menu p{max-width:30ch;line-height:1.5}
+button{font:20px Bungee,Impact,sans-serif;background:#ffc53d;color:#3a2418;border:0;padding:14px 28px;box-shadow:0 5px 0 #a86b12;cursor:pointer}
+button:focus-visible{outline:3px solid #fff}
+#menu{overflow-y:auto;justify-content:safe center;touch-action:pan-y}
+#menu>*{flex-shrink:0}
+#nav{display:flex;flex-wrap:wrap;gap:12px;justify-content:center;margin-top:20px;max-width:420px}
+#nav button,#panel button{font-size:14px;padding:11px 14px}
+#panel{width:min(420px,100%);display:flex;flex-direction:column;gap:12px}
+#panel[hidden],#quit[hidden]{display:none}
+#panel h2{margin:0;color:#ffc53d}
+#panel p{margin:0 auto;font-size:13px}
+#panel .row{display:flex;flex-wrap:wrap;gap:8px;justify-content:center}
+#panel button.card{display:block;width:100%;text-align:left;background:#6b4630;color:#fff6e3;box-shadow:0 4px 0 #3a2418}
+#panel button.on{background:#ffc53d;color:#3a2418;box-shadow:0 4px 0 #a86b12}
+#panel button:disabled{opacity:.5;cursor:default}
+.card small{display:block;font-size:11px;line-height:1.5;margin-top:4px}
+input{font:18px Bungee,Impact,sans-serif;padding:12px;border:3px solid #3a2418;background:#fff6e3;color:#3a2418;min-width:0;user-select:text;-webkit-user-select:text}
+.code{font-size:40px;letter-spacing:.12em;color:#ffc53d;user-select:text;-webkit-user-select:text}
+table{border-collapse:collapse;font-size:12px;width:100%}
+td,th{padding:6px 4px;border-bottom:2px solid #6b4630;text-align:right;overflow-wrap:anywhere}
+td:nth-child(2),th:nth-child(2){text-align:left}
+#abilities{position:fixed;right:12px;bottom:calc(16px + env(safe-area-inset-bottom,0px));display:flex;gap:10px}
+#abilities button{width:66px;height:66px;border-radius:50%;padding:0;font-size:11px;box-shadow:0 4px 0 #a86b12;touch-action:none}
+#abilities button.cooling{color:#fff6e3;box-shadow:0 4px 0 #3a2418}
+#abilities button.active{outline:4px solid #fff6e3}
+#quit{position:fixed;left:12px;bottom:calc(16px + env(safe-area-inset-bottom,0px));font-size:12px;padding:10px 14px}
+#toast{position:fixed;left:12px;right:12px;top:40%;text-align:center;pointer-events:none;text-shadow:2px 2px 0 #3a2418}
+#menu [hidden]{display:none!important}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hud">
+  <div>Armor<div id="bar"><div id="fill"></div></div><div id="wave">Wave 1</div></div>
+  <div id="score">0</div>
+</div>
+<div id="abilities"></div>
+<button id="quit" hidden>Leave</button>
+<div id="toast" role="status"></div>
+<div id="menu">
+  <h1 id="title">Wreck Yard</h1>
+  <p id="msg">Drag anywhere to drive (or use arrows / WASD). Hit rivals nose-first at speed and protect your sides.</p>
+  <button id="go">Start engine</button>
+  <nav id="nav"></nav>
+  <div id="panel" hidden></div>
+</div>
+<script>
+const $=id=>document.getElementById(id), cv=$('c'), g=cv.getContext('2d');
+const R=800, keys={};
+let W,H,me,foes,bits,marks,wave,score,shake=0,run=false,stick=null,last=0,audio;
+let players=[],net=null,nid=0,rings=[];
+function size(){const d=devicePixelRatio||1;W=cv.clientWidth;H=cv.clientHeight;cv.width=W*d;cv.height=H*d;g.setTransform(d,0,0,d,0,0)}
+addEventListener('resize',size);size();
+
+const car=(x,y,color,hp,power)=>({x,y,vx:0,vy:0,a:-Math.PI/2,color,hp,max:hp,power,cool:0});
+function spawn(){
+  $('wave').textContent='Wave '+wave;
+  for(let i=0;i<wave+1;i++){
+    const t=Math.random()*6.28;
+    let x=me.x+Math.cos(t)*500,y=me.y+Math.sin(t)*500;
+    const d=Math.hypot(x,y);if(d>R-40){x*=(R-40)/d;y*=(R-40)/d}
+    foes.push(makeFoe(car(x,y,'#d9432f',40+wave*8,230+Math.min(wave*14,160)),i));
+  }
+}
+function start(){
+  me=makeDriver(0,loadout());players=[me];foes=[];bits=[];marks=[];rings=[];wave=1;score=0;run=true;stick=null;
+  $('menu').style.display='none';spawn();onStart();
+  try{audio=audio||new AudioContext();audio.resume()}catch(e){}
+}
+$('go').onclick=start;
+
+function thud(v){
+  if(!audio)return;
+  const o=audio.createOscillator(),a=audio.createGain(),t=audio.currentTime;
+  o.type='square';o.frequency.setValueAtTime(140,t);o.frequency.exponentialRampToValueAtTime(35,t+.2);
+  a.gain.setValueAtTime(Math.min(v/1500,.25),t);a.gain.exponentialRampToValueAtTime(.001,t+.2);
+  o.connect(a).connect(audio.destination);o.start(t);o.stop(t+.2);
+}
+function burst(x,y,color,n){
+  for(let i=0;i<n;i++)bits.push({x,y,vx:(Math.random()-.5)*400,vy:(Math.random()-.5)*400,life:.7,color,s:3+Math.random()*4});
+}
+function drive(c,dx,dy,dt){
+  const m=Math.hypot(dx,dy);
+  if(m>.1){
+    const diff=Math.atan2(Math.sin(Math.atan2(dy,dx)-c.a),Math.cos(Math.atan2(dy,dx)-c.a));
+    c.a+=Math.max(-4*dt,Math.min(4*dt,diff));
+    const p=c.power*Math.min(m,1)*boost(c,'power');
+    c.vx+=Math.cos(c.a)*p*dt;c.vy+=Math.sin(c.a)*p*dt;
+  }
+  // tyres grip: bleed off sideways speed to allow a little drift
+  const fx=Math.cos(c.a),fy=Math.sin(c.a),f=c.vx*fx+c.vy*fy,s=-c.vx*fy+c.vy*fx;
+  const fk=f*Math.exp(-.9*dt),sk=s*Math.exp(-4*dt);
+  c.vx=fx*fk-fy*sk;c.vy=fy*fk+fx*sk;
+  c.x+=c.vx*dt;c.y+=c.vy*dt;c.cool-=dt;
+  if(Math.abs(s)>60)marks.push({x:c.x-fx*16,y:c.y-fy*16});
+  if(Math.random()<dt*(c.hp<c.max*.4?25:0))bits.push({x:c.x,y:c.y,vx:0,vy:-30,life:.8,color:'#4a3a30',s:9});
+  const d=Math.hypot(c.x,c.y);
+  if(d>R-24){
+    const nx=c.x/d,ny=c.y/d,v=c.vx*nx+c.vy*ny;
+    c.x=nx*(R-24);c.y=ny*(R-24);
+    if(v>0){c.vx-=1.6*v*nx;c.vy-=1.6*v*ny}
+  }
+}
+function collide(a,b){
+  if(a.hp<=0||b.hp<=0||ghost(a)||ghost(b))return;
+  let dx=b.x-a.x,dy=b.y-a.y,d=Math.hypot(dx,dy)||1;
+  if(d>=40)return;
+  dx/=d;dy/=d;
+  const push=(40-d)/2;a.x-=dx*push;a.y-=dy*push;b.x+=dx*push;b.y+=dy*push;
+  const v=(a.vx-b.vx)*dx+(a.vy-b.vy)*dy;
+  if(v<=0)return;
+  a.vx-=v*dx*.9;a.vy-=v*dy*.9;b.vx+=v*dx*.9;b.vy+=v*dy*.9;
+  if(v<60||a.cool>0||b.cool>0)return;
+  damage(a,b,v,dx,dy);
+}
+function update(dt){
+  let dx=(keys.arrowright||keys.d?1:0)-(keys.arrowleft||keys.a?1:0);
+  let dy=(keys.arrowdown||keys.s?1:0)-(keys.arrowup||keys.w?1:0);
+  if(stick){dx=(stick.x-stick.ox)/50;dy=(stick.y-stick.oy)/50}
+  for(const p of players){
+    tick(p,dt);
+    if(p.hp>0)drive(p,p===me?dx:p.ix,p===me?dy:p.iy,dt);
+  }
+  for(const f of foes){
+    tick(f,dt);
+    const [ax,ay]=think(f,dt);
+    drive(f,ax,ay,dt);
+    for(const p of players)collide(p,f);
+  }
+  for(let i=0;i<foes.length;i++)for(let j=i+1;j<foes.length;j++)collide(foes[i],foes[j]);
+  if(players.length>1)collide(players[0],players[1]);
+  foes=foes.filter(f=>{if(f.hp>0)return true;wreck(f);return false});
+  effects(dt);
+  const out=matchOver();
+  if(out)finish(out);
+  else if(!foes.length){wave++;for(const p of players)p.hp=Math.min(p.max,Math.max(0,p.hp)+(p.hp>0?30:p.max/2));spawn()}
+  hud();
+  if(net&&net.host)publish(dt);
+}
+function drawCar(c){
+  if(c.pid!=null&&c.hp<=0)return;
+  g.save();if(ghost(c))g.globalAlpha=.4;g.translate(c.x,c.y);g.rotate(c.a);
+  g.fillStyle='#0004';g.fillRect(-20,-8,46,26);
+  g.fillStyle='#241a15';for(const x of[-18,9])for(const y of[-17,10])g.fillRect(x,y,11,7);
+  g.fillStyle=c.color;g.strokeStyle='#3a2418';g.lineWidth=3;
+  g.beginPath();g.rect(-23,-13,46,26);g.fill();g.stroke();
+  g.fillStyle='#3a2418';g.fillRect(2,-9,9,18);g.fillRect(23,-12,5,24);
+  g.fillStyle='#fff6e3';g.fillRect(-19,-3,18,6);
+  g.restore();
+  aura(c);
+  if(c!==me){g.fillStyle='#3a2418';g.fillRect(c.x-20,c.y-34,40,6);g.fillStyle='#ff4b33';g.fillRect(c.x-19,c.y-33,38*Math.max(0,c.hp/c.max),4)}
+}
+const dot=(x,y,r,c)=>{g.fillStyle=c;g.beginPath();g.arc(x,y,r,0,7);g.fill()};
+function draw(){
+  g.fillStyle='#4f6b3a';g.fillRect(0,0,W,H);
+  g.save();
+  const cam=camera();
+  g.translate(W/2-cam.x+(Math.random()-.5)*shake,H/2-cam.y+(Math.random()-.5)*shake);
+  dot(0,0,R,'#b98252');
+  for(let i=0;i<260;i++){const r=Math.sqrt((i*.618)%1)*(R-20);dot(Math.cos(i*2.4)*r,Math.sin(i*2.4)*r,2+i%4,'#a36f43')}
+  for(const m of marks)dot(m.x,m.y,4,'#6b463044');
+  for(let i=0;i<110;i++){const t=i/110*6.283,x=Math.cos(t)*R,y=Math.sin(t)*R;dot(x,y,22,i%5?'#2b211c':'#fff6e3');dot(x,y,9,'#6b4630')}
+  foes.forEach(drawCar);players.forEach(drawCar);drawRings();
+  for(const p of bits){g.globalAlpha=Math.min(1,p.life*2);dot(p.x,p.y,p.s,p.color)}
+  g.restore();g.globalAlpha=1;
+  // arrows point to rivals that are off screen
+  for(const f of foes.concat(players.filter(p=>p!==me&&p.hp>0))){
+    const x=W/2+f.x-cam.x,y=H/2+f.y-cam.y;
+    if(x<0||x>W||y<0||y>H)dot(Math.max(12,Math.min(W-12,x)),Math.max(12,Math.min(H-12,y)),8,f.color);
+  }
+  if(stick){
+    const dx=stick.x-stick.ox,dy=stick.y-stick.oy,k=Math.min(1,50/(Math.hypot(dx,dy)||1));
+    dot(stick.ox,stick.oy,50,'#3a241844');dot(stick.ox+dx*k,stick.oy+dy*k,22,'#fff6e3cc');
+  }
+}
+addEventListener('keydown',e=>{keys[e.key.toLowerCase()]=1;if(e.key.startsWith('Arrow'))e.preventDefault()});
+addEventListener('keyup',e=>keys[e.key.toLowerCase()]=0);
+addEventListener('blur',()=>{for(const k in keys)keys[k]=0;stick=null});
+cv.onpointerdown=e=>{cv.setPointerCapture(e.pointerId);stick={id:e.pointerId,ox:e.clientX,oy:e.clientY,x:e.clientX,y:e.clientY}};
+cv.onpointermove=e=>{if(stick&&e.pointerId===stick.id){stick.x=e.clientX;stick.y=e.clientY}};
+cv.onpointerup=cv.onpointercancel=e=>{if(stick&&e.pointerId===stick.id)stick=null};
+
+me=car(0,0,'#ffc53d',100,520);players=[me];foes=[];bits=[];marks=[];
+function loop(t){
+  const dt=Math.min((t-last)/1000,.033);last=t;shake*=.9;
+  if(run){if(net&&!net.host)follow(dt);else if(!(net&&net.paused))update(dt)}
+  draw();requestAnimationFrame(loop);
+}
+</script>
+<script>
+/* ===== SETUP: fill these two in to switch on Multiplayer and Leaderboard ===== */
+const CFG={url:'',   // e.g. 'https://abcdxyz.supabase.co' (no trailing slash)
+  key:'',            // publishable / anon key ONLY. Never the service_role or secret key.
+  server:'',         // game server address. Leave empty: server.js fills it in when it serves this page.
+  ice:[{urls:'stun:stun.l.google.com:19302'}]  // add a TURN server here if some networks cannot connect
+};
+
+Object.assign(CFG,window.WY_CFG||{});
+
+/* ===== Extension 1: combat, enemy classes, perks, garage ===== */
+const store={get(k,d){try{const v=localStorage.getItem('wy.'+k);return v===null?d:JSON.parse(v)}catch(e){return d}},
+  set(k,v){try{localStorage.setItem('wy.'+k,JSON.stringify(v))}catch(e){}}};
+
+// Tune enemy classes here. hp/power multiply the original wave values; ram = damage dealt, take = damage received.
+const CLASSES={
+  speed:  {tag:'SPEED',  color:'#f2f0e6',hp:.75,power:1.35,ram:.85,take:1,  perk:{power:1.3,dur:2,cd:9}},
+  berserk:{tag:'BERSERK',color:'#d9432f',hp:1,  power:1.1, ram:1.2,take:1.1,perk:{ram:1.3,power:1.15,dur:3,cd:11}},
+  tank:   {tag:'TANK',   color:'#2f9e62',hp:1.7,power:.72, ram:1.4,take:.8, perk:{take:.6,dur:3,cd:12}},
+  hunter: {tag:'HUNTER', color:'#7b52c7',hp:1,  power:1,   ram:1,  take:1,  perk:{power:1.2,dur:2.5,cd:10}},
+  tech:   {tag:'TECH',   color:'#3d8fc4',hp:1.05,power:1,  ram:.9, take:1,  perk:{heal:.04,take:.75,dur:4,cd:12}}
+};
+const ENEMY_PERKS_FROM=3, TECH_HEAL_CAP=.3, FOE_FIGHT=.07;
+
+// Add a driver perk by adding one entry here.
+const PERKS={
+  nitro:{name:'NITRO',desc:'Much faster acceleration',power:1.7,dur:3,cd:12},
+  armor:{name:'ARMOR',desc:'Take 60% less damage',take:.4,dur:4,cd:15},
+  ram:  {name:'RAM',  desc:'Deal 80% more damage',ram:1.8,dur:5,cd:16},
+  repair:{name:'REPAIR',desc:'Restore 30 armor',dur:.6,cd:25,use:c=>c.hp=Math.min(c.max,c.hp+30)},
+  shock:{name:'SHOCK',desc:'Blast nearby cars away',dur:.4,cd:14,use:shockwave},
+  ghost:{name:'GHOST',desc:'Pass through cars',ghost:true,dur:2,cd:18}
+};
+const VEHICLES={
+  stock: {name:'Original',  hp:100,power:520,ram:1,  color:'#ffc53d',need:0},
+  dart:  {name:'Dart',      hp:80, power:610,ram:.95,color:'#ff8c42',need:3},
+  hauler:{name:'Hauler',    hp:135,power:440,ram:1.15,color:'#4fb0a5',need:5},
+  bruiser:{name:'Bruiser',  hp:115,power:500,ram:1.25,color:'#e85d9e',need:8}
+};
+const bestWave=()=>store.get('best',1);
+function loadout(){
+  const v=store.get('vehicle','stock'),p=store.get('perks',['nitro','armor','repair']);
+  return {vehicle:VEHICLES[v]&&bestWave()>=VEHICLES[v].need?v:'stock',perks:p.filter(k=>PERKS[k]).slice(0,3)};
+}
+function makeDriver(pid,l){
+  const id=Object.hasOwn(VEHICLES,l.vehicle)?l.vehicle:'stock',v=VEHICLES[id];
+  const perks=(Array.isArray(l.perks)?l.perks:[]).filter((k,i,a)=>Object.hasOwn(PERKS,k)&&a.indexOf(k)===i).slice(0,3);
+  return Object.assign(car(0,0,v.color,v.hp,v.power),{pid,vehicle:id,perks,cds:{},fx:{},ram:v.ram,pts:0,kills:0,ix:0,iy:0,name:l.name||''});
+}
+function makeFoe(c,i){
+  const key=Object.keys(CLASSES)[(i+wave-1)%5],k=CLASSES[key];
+  c.hp=c.max=Math.round(c.hp*k.hp);c.power*=k.power;
+  return Object.assign(c,{id:++nid,cls:key,color:k.color,ram:k.ram,take:k.take,fx:{},cds:{p:2+Math.random()*k.perk.cd},healed:0,stuck:0,wander:0,wa:0,by:null});
+}
+
+const active=c=>{const out=[];for(const k in c.fx||{})if(c.fx[k]>0){const d=c.cls?CLASSES[c.cls].perk:PERKS[k];if(d)out.push(d)}return out};
+function boost(c,stat){let m=1;for(const d of active(c))if(d[stat])m*=d[stat];return m}
+function ghost(c){return !!(c.fx&&c.fx.ghost>0)}
+function usePerk(c,k){
+  if(!run||c.hp<=0||!c.perks.includes(k)||c.cds[k]>0||c.fx[k]>0)return false;
+  const p=PERKS[k];c.fx[k]=p.dur;c.cds[k]=p.cd;if(p.use)p.use(c);return true;
+}
+function shockwave(c){
+  for(const o of players.concat(foes)){
+    if(o===c||o.hp<=0||ghost(o))continue;
+    const dx=o.x-c.x,dy=o.y-c.y,d=Math.hypot(dx,dy)||1;
+    if(d<170){const k=420*(1-d/220);o.vx+=dx/d*k;o.vy+=dy/d*k}
+  }
+  ring(c.x,c.y,170,'#fff6e3');shake=Math.max(shake,6);
+}
+function tick(c,dt){
+  for(const k in c.fx)c.fx[k]=Math.max(0,c.fx[k]-dt);
+  for(const k in c.cds)c.cds[k]=Math.max(0,c.cds[k]-dt);
+  if(!c.cls||c.hp<=0)return;
+  const p=CLASSES[c.cls].perk;
+  if(wave>=ENEMY_PERKS_FROM&&c.cds.p<=0&&(c.cls!=='tech'||c.hp<c.max*.7)){c.fx.p=p.dur;c.cds.p=p.cd}
+  // technician repair draws from a finite pool, so it can never become unkillable
+  if(p.heal&&c.fx.p>0&&c.healed<c.max*TECH_HEAL_CAP){const h=Math.min(c.max*p.heal*dt,c.max-c.hp);c.hp+=h;c.healed+=h}
+}
+
+/* AI only chooses a steering direction; movement is still the original drive(). */
+function think(f,dt){
+  const near=list=>{let b=null,bs=Infinity;for(const o of list){const s=score1(o);if(s<bs){bs=s;b=o}}return b};
+  const alive=players.filter(p=>p.hp>0&&!ghost(p));
+  const d=o=>Math.hypot(o.x-f.x,o.y-f.y);
+  let score1=d,pool=alive,lead=.3;
+  if(f.cls==='berserk'){pool=alive.concat(foes.filter(o=>o!==f));score1=o=>d(o)*(o.pid!=null?.6:1);lead=.5}
+  else if(f.cls==='hunter'){pool=alive.concat(foes.filter(o=>o!==f&&o.hp<o.max*.5));score1=o=>d(o)*(.25+o.hp/o.max)*(o.pid!=null?.7:1)}
+  const t=near(pool);
+  let x=t?t.x+t.vx*lead-f.x:-f.x,y=t?t.y+t.vy*lead-f.y:-f.y;
+  // technician backs off while hurt, but only while its recovery perk is running
+  if(f.cls==='tech'&&t&&f.fx.p>0&&f.hp<f.max*.5){x=f.x-t.x;y=f.y-t.y}
+  const r=Math.hypot(f.x,f.y);
+  if(r>R-90&&x*f.x+y*f.y>0&&(!t||Math.hypot(t.x,t.y)<R-90)){x=-f.x-f.y;y=-f.y+f.x}
+  // anti-stuck: barely moving for 1.2s -> drive somewhere else briefly
+  f.stuck=Math.hypot(f.vx,f.vy)<25?f.stuck+dt:0;
+  if(f.stuck>1.2){f.stuck=0;f.wander=.8;f.wa=Math.atan2(-f.y,-f.x)+(Math.random()-.5)*2}
+  if(f.wander>0){f.wander-=dt;x=Math.cos(f.wa);y=Math.sin(f.wa)}
+  const m=Math.hypot(x,y)||1;return [x/m,y/m];
+}
+
+/* Called from the original collide() once per impact (0.3s cooldown per car). */
+function damage(a,b,v,dx,dy){
+  const pa=a.pid!=null,pb=b.pid!=null;
+  if(pa&&pb&&net&&net.mode==='coop')return;
+  const nose=(c,s)=>Math.max(0,(Math.cos(c.a)*dx+Math.sin(c.a)*dy)*s);
+  const ram=c=>(c.ram||1)*boost(c,'ram'), take=c=>(c.take||1)*boost(c,'take');
+  const na=nose(a,1),nb=nose(b,-1);
+  if(pa!==pb){
+    // original player-vs-rival formula
+    const p=pa?a:b,f=pa?b:a,mine=pa?na:nb,theirs=pa?nb:na;
+    const dealt=Math.round(v*.12*(.4+mine)*ram(p)*take(f));
+    f.hp-=dealt;p.hp-=v*.05*(.25+theirs*.75)*ram(f)*take(p);p.pts+=dealt;f.by=p.pid;
+  }else{
+    const k=pa?.1:FOE_FIGHT;
+    const toB=Math.round(v*k*(.4+na)*ram(a)*take(b)),toA=Math.round(v*k*(.4+nb)*ram(b)*take(a));
+    a.hp-=toA;b.hp-=toB;
+    if(pa){a.pts+=toB;b.pts+=toA}else{a.by=b.by=null}
+  }
+  a.cool=b.cool=.3;
+  const x=(a.x+b.x)/2,y=(a.y+b.y)/2;
+  emit(['hit',Math.round(x),Math.round(y),Math.round(v),a.pid??-1,b.pid??-1]);
+}
+/* One place for impact/explosion feedback, used locally and replayed on a multiplayer guest. */
+function emit(e){
+  if(e[0]==='hit'){
+    const [,x,y,v,i,j]=e,mine=i===me.pid||j===me.pid;
+    if(mine){shake=Math.min(v/25,12);thud(v)}else if(Math.hypot(x-me.x,y-me.y)<450)thud(v*.35);
+    burst(x,y,'#ffe08a',10);
+  }else{
+    const [,x,y,color]=e,near=Math.hypot(x-me.x,y-me.y);
+    burst(x,y,color,40);burst(x,y,'#ffa62b',24);burst(x,y,'#3a2418',12);ring(x,y,90,'#ffe08a');
+    if(near<600){shake=Math.max(shake,12*(1-near/700));thud(500*(1-near/700));boomNoise(1-near/700)}
+  }
+  if(net&&net.host)net.events.push(e);
+}
+function wreck(f){
+  const p=players[f.by];
+  if(f.by!=null&&p){p.pts+=50;p.kills++}
+  emit(['boom',Math.round(f.x),Math.round(f.y),f.color]);
+}
+function boomNoise(k){
+  if(!audio)return;
+  const n=audio.sampleRate*.35|0,buf=audio.createBuffer(1,n,audio.sampleRate),d=buf.getChannelData(0);
+  for(let i=0;i<n;i++)d[i]=(Math.random()*2-1)*(1-i/n)**2;
+  const src=audio.createBufferSource(),gain=audio.createGain();src.buffer=buf;gain.gain.value=.18*k;
+  src.connect(gain).connect(audio.destination);src.start();
+}
+function ring(x,y,r,color){rings.push({x,y,r,color,t:0})}
+function drawRings(){
+  for(const o of rings){g.globalAlpha=Math.max(0,1-o.t/.35);g.strokeStyle=o.color;g.lineWidth=5;g.beginPath();g.arc(o.x,o.y,o.r*Math.min(1,o.t/.35),0,7);g.stroke()}
+  g.globalAlpha=1;
+}
+function aura(c){
+  const on=Object.keys(c.fx||{}).filter(k=>c.fx[k]>0);
+  const tint={nitro:'#ff8c42',armor:'#8fd3ff',ram:'#ff4b33',repair:'#7bd34e',ghost:'#fff6e3',p:'#ffe08a'};
+  on.forEach((k,i)=>{if(!tint[k])return;g.strokeStyle=tint[k];g.lineWidth=3;g.beginPath();g.arc(c.x,c.y,30+i*4,0,7);g.stroke()});
+  g.font='9px Bungee,Impact,sans-serif';g.textAlign='center';g.fillStyle='#fff6e3';
+  if(c.cls)g.fillText(CLASSES[c.cls].tag,c.x,c.y-39);
+  else if(c!==me&&c.name)g.fillText(c.name,c.x,c.y-39);
+}
+function effects(dt){
+  for(const p of bits){p.x+=p.vx*dt;p.y+=p.vy*dt;p.life-=dt}
+  bits=bits.filter(p=>p.life>0);if(bits.length>500)bits.splice(0,bits.length-500);
+  marks.splice(0,marks.length-500);
+  for(const o of rings)o.t+=dt;rings=rings.filter(o=>o.t<.35);
+}
+function camera(){return me.hp>0?me:players.find(p=>p.hp>0)||me}
+
+const shown={};
+function put(el,prop,val){const k=el.id+prop;if(shown[k]!==val){shown[k]=val;if(prop==='text')el.textContent=val;else el.style[prop]=val}}
+function hud(){
+  score=me.pts;
+  const pct=Math.max(0,me.hp/me.max*100);
+  put($('score'),'text',String(score));
+  put($('wave'),'text','Wave '+wave);
+  put($('fill'),'width',Math.round(pct)+'%');
+  put($('fill'),'background',pct>50?'#7bd34e':pct>25?'#ffa62b':'#ff4b33');
+  [...$('abilities').children].forEach(b=>{
+    const k=b.dataset.k,cd=me.cds[k]||0,on=me.fx[k]>0;
+    const label=on?'ON':cd>0?Math.ceil(cd)+'s':PERKS[k].name;
+    if(b.textContent!==label)b.textContent=label;
+    b.classList.toggle('active',on);b.classList.toggle('cooling',cd>0);
+    const bg=cd>0?`conic-gradient(#6b4630 ${Math.round(cd/PERKS[k].cd*100)}%,#a86b12 0)`:'';
+    if(b.dataset.bg!==bg){b.dataset.bg=bg;b.style.background=bg}
+  });
+}
+function trigger(k){if(net&&!net.host)net.send({t:'perk',k});else usePerk(me,k)}
+function buttons(){
+  $('abilities').replaceChildren(...me.perks.map((k,i)=>{
+    const b=document.createElement('button');b.dataset.k=k;b.textContent=PERKS[k].name;
+    b.title=`${PERKS[k].desc} (key ${i+1})`;b.onpointerdown=e=>{e.preventDefault();trigger(k)};
+    b.onclick=e=>{if(!e.detail)trigger(k)};return b;
+  }));
+}
+addEventListener('keydown',e=>{if(run&&!e.repeat&&'123'.includes(e.key)&&me.perks[e.key-1])trigger(me.perks[e.key-1])});
+function onStart(){
+  for(const k in shown)delete shown[k];
+  buttons();$('quit').hidden=!net;hud();
+}
+function matchOver(){
+  const alive=players.filter(p=>p.hp>0);
+  if(net&&net.mode==='pvp')return alive.length<2?{winner:alive[0]?alive[0].pid:-1}:null;
+  return alive.length?null:{winner:null};
+}
+function finish(out){
+  run=false;stick=null;if(net)net.paused=false;
+  for(const p of players)p.hp=Math.max(0,p.hp);
+  const pvp=net&&net.mode==='pvp';
+  const res={mode:net?net.mode:'solo',wave,score:me.pts,kills:me.kills,won:pvp?out.winner===me.pid:wave>=4,match:net?net.match:soloMatch};
+  if(net&&net.host)net.send({t:'end',out,wave,stats:players.map(p=>({pts:p.pts,kills:p.kills}))});
+  store.set('best',Math.max(bestWave(),wave));
+  $('abilities').replaceChildren();$('quit').hidden=true;
+  $('title').textContent=pvp?(out.winner===-1?'Draw':res.won?'Victory':'Totaled'):'Totaled';
+  $('msg').textContent=`You reached wave ${wave} with ${score=me.pts} points and ${me.kills} wrecks.`;
+  $('go').textContent='Drive again';$('menu').style.display='flex';
+  report(res,out);
+  if(net)backToLobby();else home();
+}
+/* ===== Extension 2: multiplayer (WebRTC, host-authoritative, room codes) ===== */
+const ABC='ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+const rand=n=>Array.from(crypto.getRandomValues(new Uint32Array(n)),v=>ABC[v%ABC.length]).join('');
+const ROOM_TTL=5*60e3, RECONNECT_MS=20e3, SILENCE_MS=8e3;
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+function toast(t){$('toast').textContent=t||''}
+const configured=()=>!!(CFG.url&&CFG.key);
+
+/* Signaling over a Supabase Realtime broadcast channel. Only connection setup passes through it. */
+function realtimeSignal(code,onMsg){
+  const topic='realtime:wreckyard-'+code;
+  let ws,beat,ref=0,closed=false,queue=[],joined=false;
+  const raw=(t,event,payload)=>ws.send(JSON.stringify({topic:t,event,payload,ref:String(++ref),join_ref:'1'}));
+  const push=m=>raw(topic,'broadcast',{type:'broadcast',event:'sig',payload:m});
+  return new Promise((ok,fail)=>{
+    const open=()=>{
+      ws=new WebSocket(CFG.url.replace(/^http/,'ws')+'/realtime/v1/websocket?apikey='+encodeURIComponent(CFG.key)+'&vsn=1.0.0');
+      ws.onopen=()=>{raw(topic,'phx_join',{config:{broadcast:{self:false,ack:false},presence:{enabled:false},private:false}});beat=setInterval(()=>raw('phoenix','heartbeat',{}),20e3)};
+      ws.onmessage=e=>{
+        const m=JSON.parse(e.data);if(m.topic!==topic)return;
+        if(m.event==='phx_reply'&&!joined){
+          if(m.payload.status!=='ok')return fail(Error('Signaling refused the room'));
+          joined=true;queue.splice(0).forEach(push);
+          ok({send:x=>joined&&ws.readyState===1?push(x):queue.push(x),close(){closed=true;clearInterval(beat);ws.close()}});
+        }else if(m.event==='broadcast')onMsg(m.payload.payload);
+      };
+      ws.onclose=()=>{clearInterval(beat);const was=joined;joined=false;if(closed)return;if(was||ref>1)setTimeout(open,1500);else fail(Error('Cannot reach signaling'))};
+    };
+    open();setTimeout(()=>fail(Error('Signaling timed out')),10e3);
+  });
+}
+const signal=(code,fn)=>(window.WY_SIGNAL||realtimeSignal)(code,fn);
+
+const newNet=host=>({host,mode:'coop',code:'',id:rand(12),events:[],snaps:[],acc:0,seq:0,seen:0,paused:false,connected:false,peer:null,guest:null,
+  send(m){const c=this.ctl;if(c&&c.readyState==='open')c.send(JSON.stringify(m))},
+  fast(m){const c=this.st;if(c&&c.readyState==='open'&&c.bufferedAmount<65536)c.send(JSON.stringify(m))}});
+
+function makePeer(n){
+  if(n.pc)n.pc.close();
+  const pc=n.pc=new RTCPeerConnection({iceServers:CFG.ice});
+  pc.onconnectionstatechange=()=>{if(net===n&&n.pc===pc&&pc.connectionState==='failed')lost(n)};
+  return pc;
+}
+// send one complete description once ICE gathering finishes (or after 3s)
+const gathered=pc=>Promise.race([sleep(3000),new Promise(r=>{const f=()=>pc.iceGatheringState==='complete'&&r();pc.addEventListener('icegatheringstatechange',f);f()})]);
+function wire(n,ch){
+  n[ch.label]=ch;
+  ch.onmessage=e=>{if(net!==n)return;n.seen=Date.now();let m;try{m=JSON.parse(e.data)}catch(x){return}(n.host?fromGuest:fromHost)(n,m)};
+  ch.onopen=()=>{if(net===n&&n.ctl&&n.st&&n.ctl.readyState==='open'&&n.st.readyState==='open')linked(n)};
+  ch.onclose=()=>{if(net===n&&n[ch.label]===ch)lost(n)};
+}
+function linked(n){
+  if(n.connected)return;
+  n.connected=true;n.seen=Date.now();clearTimeout(n.ttl);clearInterval(n.joiner);clearTimeout(n.deadline);
+  const resumed=n.paused;n.paused=false;toast('');
+  if(!n.host){const l=loadout();n.send({t:'hello',vehicle:l.vehicle,perks:l.perks,name:myName()})}
+  if(!resumed)lobby();
+}
+function lost(n){
+  if(!n.connected)return;
+  if(n.server&&n.ws){n.ws.onclose=null;n.ws.close()}
+  n.connected=false;
+  for(const k of ['ctl','st']){const c=n[k];n[k]=null;if(c)c.close()}
+  if(n.pc){n.pc.close();n.pc=null}
+  if(run){
+    n.paused=true;toast('Connection lost. Reconnecting…');
+    n.deadline=setTimeout(()=>abandon('Connection lost. No result was recorded.'),RECONNECT_MS);
+    if(n.server)retry(n);else if(!n.host)knock(n);
+  }else if(n.server){toast('Reconnecting…');n.deadline=setTimeout(()=>abandon('Lost the game server.'),RECONNECT_MS);retry(n)}
+  else if(n.host){n.guest=n.peer=null;expire(n);lobby()}
+  else abandon('The host left the room.');
+}
+setInterval(()=>{
+  const n=net;if(!n||!n.connected)return;
+  n.send({t:'ping'});
+  if(Date.now()-n.seen>SILENCE_MS)lost(n);
+},1000);
+
+function expire(n){clearTimeout(n.ttl);n.ttl=setTimeout(()=>{if(net===n&&!n.connected)abandon('Room expired. Create a new one.')},ROOM_TTL)}
+async function connect(n,hello){
+  const auth=await token().catch(()=>null);
+  if(net!==n)return;
+  const ws=n.ws=new WebSocket(CFG.server.replace(/^http/,'ws')+'/ws');
+  const out={readyState:'open',bufferedAmount:0,send:d=>ws.readyState===1&&ws.send(d),close(){}};
+  ws.onopen=()=>{const l=loadout();out.send(JSON.stringify({...hello,auth,vehicle:l.vehicle,perks:l.perks,name:myName()}))};
+  ws.onmessage=e=>{
+    if(net!==n)return;n.seen=Date.now();const m=JSON.parse(e.data);
+    if(m.t==='joined'){
+      n.ctl=n.st=out;n.connected=true;n.code=m.code;n.slot=m.slot;n.resume=m.resume;
+      clearTimeout(n.deadline);n.paused=false;toast('');
+    }else if(m.t==='room'){n.mode=m.mode;n.peer=m.players>1?{name:m.names[1-n.slot]}:null;if(!run&&n.mode!=='solo'&&!resultOpen())lobby()}
+    else if(m.t==='error')abandon(m.why);
+    else if(m.t==='void'){run=false;$('abilities').replaceChildren();$('quit').hidden=true;lobby(m.why)}
+    else if(m.t==='saved'){$('msg').textContent+=' '+m.text}
+    else fromHost(n,m);
+  };
+  ws.onclose=()=>{if(net!==n||n.ws!==ws)return;if(n.connected)lost(n);else if(!n.resume)abandon('Cannot reach the game server.')};
+}
+function retry(n){
+  clearInterval(n.joiner);
+  n.joiner=setInterval(()=>{
+    if(net!==n||n.connected)return clearInterval(n.joiner);
+    if(!n.ws||n.ws.readyState>1)connect(n,{t:'resume',code:n.code,resume:n.resume,running:run});
+  },1500);
+}
+const resultOpen=()=>!$('title').hidden&&!$('panel').hidden;
+function serverRoom(hello,label){
+  leave();const n=net=newNet(false);n.server=true;n.mode=hello.mode||'coop';
+  panel(label,note('Contacting the game server…'),button('Cancel',()=>abandon('')));
+  connect(n,hello);
+}
+async function createRoom(){
+  if(CFG.server)return serverRoom({t:'create',mode:'coop'},'Creating room');
+  leave();const n=net=newNet(true);panel('Creating room',note('Contacting signaling…'));
+  try{
+    for(let tries=0;tries<4;tries++){
+      let taken=false,probing=true;const code=rand(6);
+      const sig=await signal(code,async m=>{
+        if(net!==n||!m||m.from===n.id)return;
+        if(m.k==='taken'&&m.to===n.id&&probing)taken=true;
+        else if(probing)return;
+        else if(m.k==='probe')n.sig.send({k:'taken',to:m.from,from:n.id});
+        else if(m.k==='join'){
+          if(n.guest&&n.guest!==m.from)return n.sig.send({k:'full',to:m.from,from:n.id});
+          if(n.connected||n.offering)return;
+          n.guest=m.from;n.offering=true;
+          const pc=makePeer(n);
+          wire(n,pc.createDataChannel('ctl'));wire(n,pc.createDataChannel('st',{ordered:false,maxRetransmits:0}));
+          await pc.setLocalDescription(await pc.createOffer());await gathered(pc);
+          n.sig.send({k:'offer',to:m.from,from:n.id,sdp:pc.localDescription.sdp});
+          // free the slot if this attempt never completes
+          setTimeout(()=>{n.offering=false;if(net===n&&!n.connected&&!run)n.guest=null},8000);
+        }else if(m.k==='answer'&&m.from===n.guest&&n.pc&&!n.pc.remoteDescription){
+          await n.pc.setRemoteDescription({type:'answer',sdp:m.sdp});n.offering=false;
+        }
+      });
+      if(net!==n)return sig.close();
+      n.sig=sig;sig.send({k:'probe',from:n.id});await sleep(700);probing=false;
+      if(net!==n)return;
+      if(!taken){n.code=code;expire(n);return lobby()}
+      sig.close();
+    }
+    throw Error('No free room code. Try again.');
+  }catch(e){if(net===n)abandon(e.message)}
+}
+function knock(n){
+  clearInterval(n.joiner);let count=0;
+  const go=()=>{
+    if(net!==n)return clearInterval(n.joiner);
+    if(++count>10&&!n.paused)return abandon('No room answered that code.');
+    n.sig.send({k:'join',from:n.id});
+  };
+  n.joiner=setInterval(go,2000);go();
+}
+async function joinRoom(code){
+  code=code.toUpperCase().replace(/[^A-Z0-9]/g,'');
+  if(code.length!==6)return toast('Room codes are 6 characters');
+  if(CFG.server)return serverRoom({t:'join',code},'Joining '+code);
+  leave();const n=net=newNet(false);n.code=code;panel('Joining '+code,note('Looking for the host…'),button('Cancel',()=>abandon('')));
+  try{
+    const sig=await signal(code,async m=>{
+      if(net!==n||!m||m.to!==n.id)return;
+      if(m.k==='full')abandon('That room is full.');
+      else if(m.k==='offer'&&!n.connected){
+        const pc=makePeer(n);
+        pc.ondatachannel=e=>wire(n,e.channel);
+        await pc.setRemoteDescription({type:'offer',sdp:m.sdp});
+        await pc.setLocalDescription(await pc.createAnswer());await gathered(pc);
+        n.sig.send({k:'answer',from:n.id,sdp:pc.localDescription.sdp});
+        clearInterval(n.joiner);
+        setTimeout(()=>{if(net===n&&n.pc===pc&&!n.connected){if(n.paused)knock(n);else abandon('Could not connect. One network may block direct links (see TURN note).')}},12e3);
+      }
+    });
+    if(net!==n)return sig.close();
+    n.sig=sig;knock(n);
+  }catch(e){if(net===n)abandon(e.message)}
+}
+function leave(){
+  const n=net;if(!n)return;
+  net=null;n.send({t:'bye'});clearTimeout(n.ttl);clearTimeout(n.deadline);clearInterval(n.joiner);
+  const {pc,sig,ws}=n;setTimeout(()=>{if(pc)pc.close();if(sig)sig.close();if(ws)ws.close()},150);toast('');
+}
+function abandon(why){
+  leave();run=false;stick=null;me.hp=Math.max(0,me.hp);
+  $('abilities').replaceChildren();$('quit').hidden=true;$('menu').style.display='flex';
+  home();if(why){$('msg').textContent=why}
+}
+$('quit').onclick=()=>abandon('You left the match.');
+
+function setupMatch(n,list){
+  players=list.map((l,i)=>makeDriver(i,l));
+  const gap=n.mode==='pvp'?220:60;
+  if(players[1]){players[0].x=-gap;players[1].x=gap}
+  if(n.mode==='pvp'){players[0].a=0;players[1].a=Math.PI}
+  me=players[n.host?0:n.slot??1];n.frames=[];n.sent=new Map();n.off={x:0,y:0,a:0};n.got=0;foes=[];bits=[];marks=[];rings=[];wave=1;score=0;nid=0;n.events=[];n.snaps=[];n.inAt=0;n.seq=0;n.lastSeq=0;stick=null;
+}
+async function startMatch(){
+  const n=net;if(n&&n.server)return n.send({t:'start'});
+ if(!n||!n.host||!n.connected||!n.peer||run||n.starting)return;
+  n.starting=true;
+  n.match=await ticket(n.mode);
+  n.starting=false;if(net!==n||!n.connected)return;
+  const l=loadout();
+  const list=[{...l,name:myName()},n.peer];
+  setupMatch(n,list);run=true;$('menu').style.display='none';spawn();
+  n.send({t:'start',mode:n.mode,match:n.match,list});onStart();
+  try{audio=audio||new AudioContext();audio.resume()}catch(e){}
+}
+function fromGuest(n,m){
+  if(m.t==='hello'){
+    n.peer={vehicle:String(m.vehicle),perks:Array.isArray(m.perks)?m.perks.map(String):[],name:String(m.name).slice(0,16)};
+    if(run){const p=players;n.send({t:'start',mode:n.mode,match:n.match,list:p.map(c=>({vehicle:c.vehicle,perks:c.perks,name:c.name}))})}
+    else{n.send({t:'lobby',mode:n.mode,name:myName()});lobby()}
+  }else if(m.t==='bye'){abandonGuest(n)}
+  else if(run&&players[1]){if(applyIntent(players[1],m))n.inAt=Date.now()}
+}
+// a remote driver only ever sends intent; positions, damage and scores are computed by the simulation
+function applyIntent(p,m){
+  if(m.t==='perk')usePerk(p,String(m.k));
+  if(m.t!=='in'||!Number.isFinite(m.x)||!Number.isFinite(m.y)||!(m.n>(p.ack||0)))return false;
+  const k=Math.min(1,1/(Math.hypot(m.x,m.y)||1));p.ix=m.x*k;p.iy=m.y*k;p.ack=m.n;p.ackAt=Date.now();return true;
+}
+function abandonGuest(n){
+  const was=run;run=false;n.connected=false;n.guest=n.peer=null;n.paused=false;
+  for(const k of ['ctl','st']){const c=n[k];n[k]=null;if(c)c.close()}
+  if(was){$('abilities').replaceChildren();$('quit').hidden=true;$('menu').style.display='flex';$('title').textContent='Wreck Yard'}
+  expire(n);lobby(was?'Your opponent left. No result was recorded.':'');
+}
+const r1=v=>Math.round(v*10)/10, fxOn=c=>Object.fromEntries(Object.entries(c.fx).filter(e=>e[1]>0).map(([k,v])=>[k,r1(v)]));
+function publish(dt){
+  const n=net;
+  if(players[1]&&Date.now()-n.inAt>500)players[1].ix=players[1].iy=0;
+  n.acc+=dt;
+  if(n.events.length)n.send({t:'ev',list:n.events.splice(0)});
+  if(n.acc<.05)return;
+  n.acc=0;
+  n.fast({t:'s',n:++n.seq,w:wave,
+    p:players.map(c=>[r1(c.x),r1(c.y),r1(c.a*10)/10,r1(c.hp),c.pts,c.cds,fxOn(c),r1(c.vx),r1(c.vy),c.ack||0,c.ackAt?Date.now()-c.ackAt:0]),
+    f:foes.map(c=>[c.id,c.cls,r1(c.x),r1(c.y),Math.round(c.a*100)/100,r1(c.hp),c.max,fxOn(c)])});
+}
+function fromHost(n,m){
+  if(m.t==='lobby'){n.mode=m.mode==='pvp'?'pvp':'coop';n.hostName=String(m.name);if(!run)lobby()}
+  else if(m.t==='start'){
+    if(run)return;
+    if(Number.isInteger(m.slot))n.slot=m.slot;
+    n.mode=['pvp','solo'].includes(m.mode)?m.mode:'coop';n.match=m.match;setupMatch(n,m.list);run=true;$('menu').style.display='none';
+    $('wave').textContent='Wave 1';joinMatch(m.match);onStart();
+  }else if(m.t==='s'&&run){
+    const last=n.snaps[n.snaps.length-1];
+    if(!last||m.n>last.n){m.at=performance.now();n.snaps.push(m);if(n.snaps.length>8)n.snaps.shift()}
+  }else if(m.t==='ev'&&run)m.list.forEach(emit);
+  else if(m.t==='end'&&run){
+    wave=m.wave;players.forEach((p,i)=>{p.pts=m.stats[i].pts;p.kills=m.stats[i].kills});
+    finish(m.out);
+  }else if(m.t==='bye')abandon('The host left the room.');
+}
+const mix=(a,b,k)=>a+(b-a)*k, mixA=(a,b,k)=>a+Math.atan2(Math.sin(b-a),Math.cos(b-a))*k;
+/* Guest side: no simulation. Draw the host's state ~100ms behind and interpolate. */
+function follow(dt){
+  const n=net;
+  n.acc+=dt;
+  let ix=(keys.arrowright||keys.d?1:0)-(keys.arrowleft||keys.a?1:0),iy=(keys.arrowdown||keys.s?1:0)-(keys.arrowup||keys.w?1:0);
+  if(stick){ix=(stick.x-stick.ox)/50;iy=(stick.y-stick.oy)/50}
+  const changed=Math.hypot(ix-(n.ix||0),iy-(n.iy||0))>.15;
+  if(n.acc>=.033||changed){
+    n.acc=0;n.ix=ix;n.iy=iy;
+    n.fast({t:'in',n:++n.seq,x:Math.round(ix*100)/100,y:Math.round(iy*100)/100});
+    n.sent.set(n.seq,performance.now());if(n.sent.size>120)n.sent.delete(n.sent.keys().next().value);
+  }
+  if(!n.paused)predict(n,ix,iy,dt);
+  const s=n.snaps;
+  if(s.length){
+    const t=performance.now()-100;
+    let i=s.length-1;while(i>0&&s[i-1].at>t)i--;
+    const b=s[i],a=s[i-1]||b,k=b.at>a.at?Math.max(0,Math.min(1,(t-a.at)/(b.at-a.at))):1;
+    wave=b.w;
+    b.p.forEach((q,j)=>{const c=players[j],o=a.p[j];if(c!==me||c.hp<=0)trail(c,mix(o[0],q[0],k),mix(o[1],q[1],k),mixA(o[2],q[2],k),dt);c.hp=q[3];c.pts=q[4];c.cds=q[5];c.fx=q[6]});
+    const latest=s[s.length-1];if(latest.n>n.got){n.got=latest.n;reconcile(n,latest)}
+    const old=new Map(a.f.map(f=>[f[0],f])),cur=new Map(foes.map(f=>[f.id,f]));
+    foes=b.f.map(q=>{
+      const o=old.get(q[0])||q,fresh=!cur.has(q[0]);
+      const c=cur.get(q[0])||{id:q[0],cls:q[1],color:CLASSES[q[1]].color,x:q[2],y:q[3],a:q[4]};
+      const x=mix(o[2],q[2],k),y=mix(o[3],q[3],k),ang=mixA(o[4],q[4],k);
+      c.hp=q[5];c.max=q[6];c.fx=q[7];
+      if(fresh)Object.assign(c,{x,y,a:ang});else trail(c,x,y,ang,dt);
+      return c;
+    });
+  }
+  effects(dt);hud();
+}
+/* Own car responds at once: run the original drive() locally, then correct towards the authority. */
+function predict(n,ix,iy,dt){
+  if(me.hp<=0)return;
+  n.frames.push({t:performance.now(),ix,iy,dt});if(n.frames.length>120)n.frames.shift();
+  me.x-=n.off.x;me.y-=n.off.y;me.a-=n.off.a;
+  drive(me,ix,iy,dt);
+  const k=Math.exp(-10*dt);n.off.x*=k;n.off.y*=k;n.off.a*=k;
+  me.x+=n.off.x;me.y+=n.off.y;me.a+=n.off.a;
+}
+// start from the authoritative state and replay the inputs it has not seen yet
+function reconcile(n,s){
+  const q=s.p[players.indexOf(me)],sent=n.sent.get(q[9]);
+  if(q[3]<=0||sent===undefined)return;
+  const c={...me,x:q[0],y:q[1],a:q[2],vx:q[7],vy:q[8]},from=sent+q[10],m=marks.length,b=bits.length;
+  for(const f of n.frames)if(f.t>from)drive(c,f.ix,f.iy,f.dt);
+  marks.length=m;bits.length=b;
+  const dx=me.x-c.x,dy=me.y-c.y,da=Math.atan2(Math.sin(me.a-c.a),Math.cos(me.a-c.a));
+  // small errors are blended out over ~0.2s; big ones (a heavy hit) snap
+  n.off=Math.hypot(dx,dy)>90?{x:0,y:0,a:0}:{x:dx,y:dy,a:da};
+  Object.assign(me,{x:c.x+n.off.x,y:c.y+n.off.y,a:c.a+n.off.a,vx:c.vx,vy:c.vy});
+}
+function trail(c,x,y,a,dt){
+  const slide=Math.abs(-(x-c.x)*Math.sin(a)+(y-c.y)*Math.cos(a))/dt;
+  c.x=x;c.y=y;c.a=a;
+  if(slide>60&&c.hp>0)marks.push({x:x-Math.cos(a)*16,y:y-Math.sin(a)*16});
+  if(c.hp>0&&c.hp<c.max*.4&&Math.random()<dt*25)bits.push({x,y,vx:0,vy:-30,life:.8,color:'#4a3a30',s:9});
+}
+/* ===== Extension 3: menus, accounts, leaderboard ===== */
+let session=store.get('session',null), soloMatch=null;
+async function http(path,body,token){
+  const h={apikey:CFG.key,'Content-Type':'application/json'};
+  if(token||CFG.key.startsWith('eyJ'))h.Authorization='Bearer '+(token||CFG.key);
+  const r=await fetch(CFG.url+path,{method:body?'POST':'GET',headers:h,body:body&&JSON.stringify(body),signal:AbortSignal.timeout(8000)});
+  const j=await r.json().catch(()=>null);
+  if(!r.ok)throw Object.assign(Error(j&&(j.msg||j.message||j.error_description)||'Request failed ('+r.status+')'),{status:r.status});
+  return j;
+}
+function keep(j){session=j&&j.access_token?{access:j.access_token,refresh:j.refresh_token,until:Date.now()+(j.expires_in||3600)*1000,id:j.user.id,name:(j.user.user_metadata||{}).name||'Driver'}:null;store.set('session',session)}
+async function token(){
+  if(!session)return null;
+  if(Date.now()>session.until-60e3){
+    try{keep(await http('/auth/v1/token?grant_type=refresh_token',{refresh_token:session.refresh}))}
+    catch(e){if(e.status>=400&&e.status<500)keep(null);return null}
+  }
+  return session&&session.access;
+}
+async function rpc(name,args){const t=await token();if(!t)throw Error('Sign in first');return http('/rest/v1/rpc/'+name,args,t)}
+const myName=()=>(session&&session.name)||'Rival';
+// match tickets make each result submittable exactly once; every failure leaves the game playable
+async function ticket(mode){if(CFG.server||!configured()||!session)return null;try{return await rpc('start_match',{p_mode:mode})}catch(e){return null}}
+let joining=Promise.resolve();
+function joinMatch(id){joining=id&&configured()&&session?rpc('join_match',{p_match:id}).catch(()=>{}):Promise.resolve()}
+async function report(res){
+  if(CFG.server){if(!net)$('msg').textContent+=' Practice run: only server matches are ranked.';return}
+  if(!configured())return;
+  const add=t=>{$('msg').textContent+=' '+t};
+  if(!session)return add('Sign in under Leaderboard to get ranked.');
+  try{
+    await joining;const id=await res.match;
+    if(!id)return add('Not ranked: no match ticket (offline or host signed out).');
+    await rpc('submit_match',{p_match:id,p_score:res.score,p_wave:res.wave,p_kills:res.kills,p_won:!!res.won});
+    add(res.mode==='pvp'?'Result sent. The win counts once both players report.':'Result saved.');
+  }catch(e){add('Not saved: '+e.message)}
+}
+const plainStart=start;
+$('go').onclick=()=>{leave();plainStart();soloMatch=ticket('solo')};
+
+/* menus */
+function h(tag,props,...kids){const e=Object.assign(document.createElement(tag),props||{});e.append(...kids.filter(x=>x!=null));return e}
+const button=(label,fn,cls)=>h('button',{textContent:label,onclick:fn,className:cls||''});
+const note=t=>h('p',{textContent:t});
+const SETUP='This needs your own free Supabase project. Paste its URL and publishable key into CFG near the top of the script (steps are in the comment at the top of the file). Single player works without it.';
+function panel(title,...kids){
+  for(const id of ['msg','go','nav','title'])$(id).hidden=true;
+  $('panel').hidden=false;$('panel').replaceChildren(h('h2',{textContent:title}),...kids.filter(Boolean));
+}
+function home(){for(const id of ['msg','go','nav','title'])$(id).hidden=false;$('panel').hidden=true}
+const back=()=>button('Back',()=>{if(net)leave();home()});
+if(CFG.server)$('nav').append(button('Ranked run',()=>serverRoom({t:'create',mode:'solo'},'Ranked run')));
+$('nav').append(button('Multiplayer',multiplayer),button('Leaderboard',()=>board(0)),button('Garage',garage),button('Driver perks',perkMenu));
+function garage(){
+  const cur=loadout().vehicle;
+  panel('Garage',note('Best wave so far: '+bestWave()),...Object.entries(VEHICLES).map(([k,v])=>{
+    const locked=bestWave()<v.need;
+    const b=button(v.name+(k===cur?' ✓':''),()=>{store.set('vehicle',k);garage()},'card'+(k===cur?' on':''));
+    b.disabled=locked;
+    b.append(h('small',{textContent:`Armor ${v.hp} · Power ${v.power} · Ram x${v.ram}`+(locked?` · Unlocks at wave ${v.need}`:'')}));
+    return b;
+  }),back());
+}
+function perkMenu(){
+  const picked=loadout().perks;
+  panel('Driver perks',note('Pick up to 3. In a match, tap them or press 1, 2, 3.'),...Object.entries(PERKS).map(([k,p])=>{
+    const i=picked.indexOf(k);
+    const b=button(p.name+(i>=0?` (${i+1})`:''),()=>{
+      if(i>=0)picked.splice(i,1);else if(picked.length<3)picked.push(k);else return;
+      store.set('perks',picked);perkMenu();
+    },'card'+(i>=0?' on':''));
+    b.append(h('small',{textContent:`${p.desc} · lasts ${p.dur}s · cooldown ${p.cd}s`}));
+    return b;
+  }),back());
+}
+function multiplayer(){
+  if(!CFG.server&&!configured()&&!window.WY_SIGNAL)return panel('Multiplayer',note(SETUP),back());
+  const input=h('input',{placeholder:'ROOM CODE',maxLength:6,autocapitalize:'characters',autocomplete:'off',ariaLabel:'Room code'});
+  panel('Multiplayer',note('Internet play between two devices ('+(CFG.server?'through the game server':'WebRTC')+', not Bluetooth).'),button('Create room',createRoom),input,button('Join room',()=>joinRoom(input.value)),back());
+}
+function lobby(message){
+  const n=net;if(!n||run)return;
+  $('menu').style.display='flex';
+  const boss=n.server?n.slot===0:n.host;
+  const modes=h('div',{className:'row'},...[['coop','Co-op'],['pvp','Versus']].map(([k,label])=>{
+    const b=button(label,()=>{n.mode=k;n.send({t:n.server?'mode':'lobby',mode:k,name:myName()});lobby()},n.mode===k?'on':'');
+    b.disabled=!boss;return b;
+  }));
+  const start_=button('Start match',startMatch);start_.disabled=!(n.connected&&n.peer);
+  panel('Lobby',
+    message?note(message):null,
+    h('div',{className:'code',textContent:n.code}),
+    note(boss?(n.peer||n.host&&n.connected?'Player 2 connected: '+(n.peer?n.peer.name:'…'):'Share this code. Waiting for player 2. Keep this screen open.'):'Connected to '+(n.hostName||'host')+'. Waiting for them to start.'),
+    modes,
+    note(n.mode==='pvp'?'Fight each other. AI cars stay in the arena.':'Survive the waves together.'),
+    configured()&&!session?note('Sign in under Leaderboard before creating a room if you want results ranked.'):null,
+    boss?start_:null,back());
+}
+let resultNote=null;
+function backToLobby(){ // show the result first, then offer the room again
+  $('go').hidden=true;$('nav').hidden=true;
+  if(net.mode==='solo'){$('panel').hidden=false;$('panel').replaceChildren(button('Run again',()=>net.send({t:'start'})),button('Menu',()=>abandon('')));$('title').hidden=$('msg').hidden=false;return}
+  $('panel').hidden=false;$('panel').replaceChildren(button('Back to lobby',()=>{$('title').textContent='Wreck Yard';lobby()}),button('Leave room',()=>abandon('')));
+  $('title').hidden=$('msg').hidden=false;
+}
+const BOARDS=[['Wreck Masters','wins','Wins'],['Demolition Experts','kills','Elims'],['Survival Kings','best_wave','Wave'],['Arena Legends','best_score','Score'],['Multiplayer Champions','pvp_wins','PvP']];
+let boardView=0;
+async function board(i){
+  if(!configured())return panel('Leaderboard',note(SETUP),back());
+  const view=++boardView,[name,key,label]=BOARDS[i];
+  const tabs=h('div',{className:'row'},...BOARDS.map((b,j)=>button(b[0],()=>board(j),i===j?'on':'')));
+  const out=h('div',null,note('Loading…'));
+  panel('Leaderboard',tabs,out,account(i),back());
+  try{
+    const rows=await http(`/rest/v1/profiles?select=id,name,wins,losses,kills,best_score,best_wave,pvp_wins,points&order=${key}.desc,points.desc&limit=20`);
+    if(view!==boardView)return;
+    const extra=key==='best_wave'||key==='pvp_wins';
+    const tr=(cells,tag)=>h('tr',null,...cells.map(c=>h(tag,{textContent:c})));
+    out.replaceChildren(h('p',{textContent:name}),rows.length?h('table',null,
+      tr(['#','Driver','Wins','Elims','Score',...(extra?[label]:[])],'th'),
+      ...rows.map((r,j)=>tr([j+1,r.name+(session&&r.id===session.id?' (you)':''),r.wins,r.kills,r.best_score,...(extra?[r[key]]:[])],'td'))):note('No ranked drivers yet.'));
+    if(session){
+      const [m]=await http('/rest/v1/profiles?select=*&id=eq.'+session.id);
+      if(m&&view===boardView)out.append(note(`You: ${m.wins} won, ${m.losses} lost, ${m.points} ranking points.`));
+    }
+  }catch(e){if(view===boardView)out.replaceChildren(note('Leaderboard unavailable: '+e.message))}
+}
+function account(i){
+  if(session)return h('div',{className:'row'},note('Signed in as '+session.name),button('Sign out',()=>{keep(null);board(i)}));
+  const name=h('input',{placeholder:'Display name (new)',maxLength:16}),mail=h('input',{placeholder:'Email',type:'email',autocomplete:'email'}),
+    pass=h('input',{placeholder:'Password',type:'password'}),say=note('');
+  const go=async signup=>{
+    say.textContent='Working…';
+    try{
+      const body={email:mail.value.trim(),password:pass.value};
+      if(signup){
+        if(!name.value.trim())return say.textContent='Choose a display name.';
+        body.data={name:name.value.trim()};
+      }
+      const j=await http(signup?'/auth/v1/signup':'/auth/v1/token?grant_type=password',body);
+      if(!j.access_token)return say.textContent='Check your email to confirm, then sign in.';
+      keep(j);board(i);
+    }catch(e){say.textContent=e.message}
+  };
+  return h('div',{className:'row'},name,mail,pass,button('Sign in',()=>go(false)),button('Create account',()=>go(true)),say);
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
