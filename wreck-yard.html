@@ -9,7 +9,8 @@ GAME SERVER (recommended: cheat-resistant ranking, works on mobile networks)
     The service key goes ONLY in the host's environment settings, never in this file.
  d. Open the server's https address. No CFG editing is needed. Steps 3 to 5 below are not used.
 
-WITHOUT A SERVER (casual play; single player needs no setup at all)
+WITHOUT A SERVER (works from this file alone: single player, direct-connect multiplayer
+ using invite codes, and records saved on the phone. Steps below add room codes and online ranking.)
  1. Create a project at supabase.com.
  2. SQL Editor: paste everything between BEGIN SQL and END SQL below, run it once.
  3. Copy the project URL and publishable (anon) key into CFG, near the start of the second script.
@@ -190,6 +191,7 @@ button:focus-visible{outline:3px solid #fff}
 #panel button.on{background:#ffc53d;color:#3a2418;box-shadow:0 4px 0 #a86b12}
 #panel button:disabled{opacity:.5;cursor:default}
 .card small{display:block;font-size:11px;line-height:1.5;margin-top:4px}
+#panel textarea{font:11px monospace;padding:8px;border:3px solid #3a2418;background:#fff6e3;color:#3a2418;word-break:break-all;resize:none;user-select:text;-webkit-user-select:text;touch-action:auto}
 input{font:18px Bungee,Impact,sans-serif;padding:12px;border:3px solid #3a2418;background:#fff6e3;color:#3a2418;min-width:0;user-select:text;-webkit-user-select:text}
 .code{font-size:40px;letter-spacing:.12em;color:#ffc53d;user-select:text;-webkit-user-select:text}
 table{border-collapse:collapse;font-size:12px;width:100%}
@@ -642,6 +644,7 @@ function linked(n){
 }
 function lost(n){
   if(!n.connected)return;
+  if(n.manual)return abandon('Connection lost. No result was recorded.');
   if(n.server&&n.ws){n.ws.onclose=null;n.ws.close()}
   n.connected=false;
   for(const k of ['ctl','st']){const c=n[k];n[k]=null;if(c)c.close()}
@@ -769,6 +772,62 @@ function abandon(why){
   $('abilities').replaceChildren();$('quit').hidden=true;$('menu').style.display='flex';
   home();if(why){$('msg').textContent=why}
 }
+/* Direct connect: no server and no account. The two players pass the WebRTC descriptions by hand. */
+const pipe=async(bytes,T)=>new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(new T('deflate-raw'))).arrayBuffer());
+async function pack(desc){
+  const z=await pipe(new TextEncoder().encode(desc.sdp),CompressionStream);
+  return 'WY'+(desc.type==='offer'?'O':'A')+btoa(String.fromCharCode(...z));
+}
+async function unpack(text,type){
+  const s=String(text).replace(/\s+/g,''),tag='WY'+(type==='offer'?'O':'A');
+  const at=s.indexOf(tag);if(at<0)throw Error(type==='offer'?'That is not an invite code.':'That is not a reply code.');
+  try{return {type,sdp:new TextDecoder().decode(await pipe(Uint8Array.from(atob(s.slice(at+3)),c=>c.charCodeAt(0)),DecompressionStream))}}
+  catch(e){throw Error('The code is incomplete. Copy all of it.')}
+}
+function codeBox(value){
+  const box=h('textarea',{rows:4,value:value||'',readOnly:!!value,ariaLabel:value?'Your code':'Paste code here',placeholder:value?'':'PASTE CODE HERE'});
+  if(!value)return [box];
+  const b=button('Copy code',async()=>{
+    try{await navigator.clipboard.writeText(value)}catch(e){box.select();document.execCommand('copy')}
+    b.textContent='Copied';
+  });
+  return [box,b];
+}
+function watch(n,pc){
+  pc.addEventListener('connectionstatechange',()=>{if(net===n&&!n.connected&&pc.connectionState==='failed')abandon('Could not connect. Try the same Wi-Fi or hotspot, then make a new invite.')});
+}
+const directNet=host=>{leave();const n=net=newNet(host);n.manual=true;n.code='DIRECT';return n};
+async function directHost(){
+  const n=directNet(true);panel('Invite',note('Creating your invite…'),back());
+  try{
+    const pc=makePeer(n);watch(n,pc);
+    wire(n,pc.createDataChannel('ctl'));wire(n,pc.createDataChannel('st',{ordered:false,maxRetransmits:0}));
+    await pc.setLocalDescription(await pc.createOffer());await gathered(pc);
+    const invite=await pack(pc.localDescription);if(net!==n)return;
+    const [reply]=codeBox(),say=note('');
+    panel('Invite',note('1. Send this code to your friend.'),...codeBox(invite),note('2. Paste the reply code they send back.'),reply,
+      button('Connect',async()=>{
+        try{
+          if(!pc.remoteDescription)await pc.setRemoteDescription(await unpack(reply.value,'answer'));
+          say.textContent='Connecting…';
+          setTimeout(()=>{if(net===n&&!n.connected)abandon('Could not connect. Try the same Wi-Fi or hotspot, then make a new invite.')},15e3);
+        }catch(e){say.textContent=e.message}
+      }),say,back());
+  }catch(e){if(net===n)abandon(e.message)}
+}
+function directJoin(){
+  leave();const [offer]=codeBox(),say=note('');
+  panel('Join',note('Paste the invite code from your friend.'),offer,button('Make reply code',async()=>{
+    try{
+      const desc=await unpack(offer.value,'offer');
+      const n=directNet(false),pc=makePeer(n);watch(n,pc);
+      pc.ondatachannel=e=>wire(n,e.channel);
+      await pc.setRemoteDescription(desc);await pc.setLocalDescription(await pc.createAnswer());await gathered(pc);
+      const reply=await pack(pc.localDescription);if(net!==n||n.connected)return;
+      panel('Reply',note('Send this code back to your friend, then keep this screen open.'),...codeBox(reply),back());
+    }catch(e){say.textContent=e.message}
+  }),say,back());
+}
 $('quit').onclick=()=>abandon('You left the match.');
 
 function setupMatch(n,list){
@@ -805,6 +864,7 @@ function applyIntent(p,m){
   const k=Math.min(1,1/(Math.hypot(m.x,m.y)||1));p.ix=m.x*k;p.iy=m.y*k;p.ack=m.n;p.ackAt=Date.now();return true;
 }
 function abandonGuest(n){
+  if(n.manual)return abandon('Your opponent left. No result was recorded.');
   const was=run;run=false;n.connected=false;n.guest=n.peer=null;n.paused=false;
   for(const k of ['ctl','st']){const c=n[k];n[k]=null;if(c)c.close()}
   if(was){$('abilities').replaceChildren();$('quit').hidden=true;$('menu').style.display='flex';$('title').textContent='Wreck Yard'}
@@ -925,6 +985,7 @@ async function ticket(mode){if(CFG.server||!configured()||!session)return null;t
 let joining=Promise.resolve();
 function joinMatch(id){joining=id&&configured()&&session?rpc('join_match',{p_match:id}).catch(()=>{}):Promise.resolve()}
 async function report(res){
+  remember(res);
   if(CFG.server){if(!net)$('msg').textContent+=' Practice run: only server matches are ranked.';return}
   if(!configured())return;
   const add=t=>{$('msg').textContent+=' '+t};
@@ -935,6 +996,21 @@ async function report(res){
     await rpc('submit_match',{p_match:id,p_score:res.score,p_wave:res.wave,p_kills:res.kills,p_won:!!res.won});
     add(res.mode==='pvp'?'Result sent. The win counts once both players report.':'Result saved.');
   }catch(e){add('Not saved: '+e.message)}
+}
+// real results from this device only; nothing is seeded or simulated
+function remember(r){
+  const d=store.get('records',{runs:0,kills:0,pvpWins:0,pvpLosses:0,top:[]});
+  d.runs++;d.kills+=r.kills;
+  if(r.mode==='pvp')r.won?d.pvpWins++:d.pvpLosses++;
+  d.top=d.top.concat({score:r.score,wave:r.wave,kills:r.kills,mode:r.mode}).sort((a,b)=>b.score-a.score).slice(0,10);
+  store.set('records',d);
+}
+function localBoard(){
+  const d=store.get('records',null);
+  const tr=(cells,tag)=>h('tr',null,...cells.map(c=>h(tag,{textContent:c})));
+  panel('This phone',d?note(`${d.runs} matches · ${d.kills} wrecks · best wave ${bestWave()} · versus ${d.pvpWins} won, ${d.pvpLosses} lost`):note('No matches yet. Play one and it shows here.'),
+    d&&h('table',null,tr(['#','Mode','Wave','Wrecks','Score'],'th'),...d.top.map((r,i)=>tr([i+1,{solo:'Solo',coop:'Co-op',pvp:'Versus'}[r.mode]||r.mode,r.wave,r.kills,r.score],'td'))),
+    note('Saved on this device only. It is not an online ranking.'),back());
 }
 const plainStart=start;
 $('go').onclick=()=>{leave();plainStart();soloMatch=ticket('solo')};
@@ -975,7 +1051,8 @@ function perkMenu(){
   }),back());
 }
 function multiplayer(){
-  if(!CFG.server&&!configured()&&!window.WY_SIGNAL)return panel('Multiplayer',note(SETUP),back());
+  const direct=[button('Invite a friend',directHost),button('I have an invite',directJoin)];
+  if(!CFG.server&&!configured()&&!window.WY_SIGNAL)return panel('Multiplayer',note('Two players, no account needed. You swap two codes (WhatsApp, SMS or any chat).'),...direct,back());
   const input=h('input',{placeholder:'ROOM CODE',maxLength:6,autocapitalize:'characters',autocomplete:'off',ariaLabel:'Room code'});
   panel('Multiplayer',note('Internet play between two devices ('+(CFG.server?'through the game server':'WebRTC')+', not Bluetooth).'),button('Create room',createRoom),input,button('Join room',()=>joinRoom(input.value)),back());
 }
@@ -990,7 +1067,7 @@ function lobby(message){
   const start_=button('Start match',startMatch);start_.disabled=!(n.connected&&n.peer);
   panel('Lobby',
     message?note(message):null,
-    h('div',{className:'code',textContent:n.code}),
+    n.manual?null:h('div',{className:'code',textContent:n.code}),
     note(boss?(n.peer||n.host&&n.connected?'Player 2 connected: '+(n.peer?n.peer.name:'…'):'Share this code. Waiting for player 2. Keep this screen open.'):'Connected to '+(n.hostName||'host')+'. Waiting for them to start.'),
     modes,
     note(n.mode==='pvp'?'Fight each other. AI cars stay in the arena.':'Survive the waves together.'),
@@ -1007,7 +1084,7 @@ function backToLobby(){ // show the result first, then offer the room again
 const BOARDS=[['Wreck Masters','wins','Wins'],['Demolition Experts','kills','Elims'],['Survival Kings','best_wave','Wave'],['Arena Legends','best_score','Score'],['Multiplayer Champions','pvp_wins','PvP']];
 let boardView=0;
 async function board(i){
-  if(!configured())return panel('Leaderboard',note(SETUP),back());
+  if(!configured())return localBoard();
   const view=++boardView,[name,key,label]=BOARDS[i];
   const tabs=h('div',{className:'row'},...BOARDS.map((b,j)=>button(b[0],()=>board(j),i===j?'on':'')));
   const out=h('div',null,note('Loading…'));
