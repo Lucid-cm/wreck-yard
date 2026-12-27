@@ -202,8 +202,12 @@ td:nth-child(2),th:nth-child(2){text-align:left}
 #abilities button.cooling{color:#fff6e3;box-shadow:0 4px 0 #3a2418}
 #abilities button.active{outline:4px solid #fff6e3}
 #quit{position:fixed;left:12px;bottom:calc(16px + env(safe-area-inset-bottom,0px));font-size:12px;padding:10px 14px}
-#toast{position:fixed;left:12px;right:12px;top:40%;text-align:center;pointer-events:none;text-shadow:2px 2px 0 #3a2418}
+#toast{position:fixed;z-index:5;left:12px;right:12px;top:12%;text-align:center;pointer-events:none;text-shadow:2px 2px 0 #3a2418}
 #menu [hidden]{display:none!important}
+#toast:not(:empty){background:#3a2418;padding:10px}
+#panel button.alt{background:#6b4630;color:#fff6e3;box-shadow:0 4px 0 #2a1a10}
+#panel .step{color:#ffc53d;margin-top:8px}
+#panel input{text-align:center;text-transform:uppercase;letter-spacing:.12em}
 </style>
 </head>
 <body>
@@ -540,7 +544,7 @@ function hud(){
   score=me.pts;
   const pct=Math.max(0,me.hp/me.max*100);
   put($('score'),'text',String(score));
-  put($('wave'),'text','Wave '+wave);
+  put($('wave'),'text','Wave '+wave+(me.hp<=0&&players.length>1?' · Spectating':''));
   put($('fill'),'width',Math.round(pct)+'%');
   put($('fill'),'background',pct>50?'#7bd34e':pct>25?'#ffa62b':'#ff4b33');
   [...$('abilities').children].forEach(b=>{
@@ -563,7 +567,7 @@ function buttons(){
 addEventListener('keydown',e=>{if(run&&!e.repeat&&'123'.includes(e.key)&&me.perks[e.key-1])trigger(me.perks[e.key-1])});
 function onStart(){
   for(const k in shown)delete shown[k];
-  buttons();$('quit').hidden=!net;hud();
+  buttons();resetQuit();$('quit').hidden=!net;hud();
 }
 function matchOver(){
   const alive=players.filter(p=>p.hp>0);
@@ -589,7 +593,8 @@ const ABC='ABCDEFGHJKMNPQRSTUVWXYZ23456789';
 const rand=n=>Array.from(crypto.getRandomValues(new Uint32Array(n)),v=>ABC[v%ABC.length]).join('');
 const ROOM_TTL=5*60e3, RECONNECT_MS=20e3, SILENCE_MS=8e3;
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
-function toast(t){$('toast').textContent=t||''}
+let toastTimer;
+function toast(t,sticky){clearTimeout(toastTimer);$('toast').textContent=t||'';if(t&&!sticky)toastTimer=setTimeout(toast,3000)}
 const configured=()=>!!(CFG.url&&CFG.key);
 
 /* Signaling over a Supabase Realtime broadcast channel. Only connection setup passes through it. */
@@ -650,10 +655,10 @@ function lost(n){
   for(const k of ['ctl','st']){const c=n[k];n[k]=null;if(c)c.close()}
   if(n.pc){n.pc.close();n.pc=null}
   if(run){
-    n.paused=true;toast('Connection lost. Reconnecting…');
+    n.paused=true;toast('Connection lost. Reconnecting…',true);
     n.deadline=setTimeout(()=>abandon('Connection lost. No result was recorded.'),RECONNECT_MS);
     if(n.server)retry(n);else if(!n.host)knock(n);
-  }else if(n.server){toast('Reconnecting…');n.deadline=setTimeout(()=>abandon('Lost the game server.'),RECONNECT_MS);retry(n)}
+  }else if(n.server){toast('Reconnecting…',true);n.deadline=setTimeout(()=>abandon('Lost the game server.'),RECONNECT_MS);retry(n)}
   else if(n.host){n.guest=n.peer=null;expire(n);lobby()}
   else abandon('The host left the room.');
 }
@@ -768,9 +773,11 @@ function leave(){
   const {pc,sig,ws}=n;setTimeout(()=>{if(pc)pc.close();if(sig)sig.close();if(ws)ws.close()},150);toast('');
 }
 function abandon(why){
-  leave();run=false;stick=null;me.hp=Math.max(0,me.hp);
+  const played=run;leave();run=false;stick=null;me.hp=Math.max(0,me.hp);$('title').textContent='Wreck Yard';
   $('abilities').replaceChildren();$('quit').hidden=true;$('menu').style.display='flex';
-  home();if(why){$('msg').textContent=why}
+  home();if(!why)return;
+  if(why==='You left the match.'){$('msg').textContent=why;return}
+  panel(played?'Match ended':'Not connected',note(why),button('Back to multiplayer',multiplayer),button('Main menu',home,'alt'));
 }
 /* Direct connect: no server and no account. The two players pass the WebRTC descriptions by hand. */
 const pipe=async(bytes,T)=>new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(new T('deflate-raw'))).arrayBuffer());
@@ -779,56 +786,87 @@ async function pack(desc){
   return 'WY'+(desc.type==='offer'?'O':'A')+btoa(String.fromCharCode(...z));
 }
 async function unpack(text,type){
-  const s=String(text).replace(/\s+/g,''),tag='WY'+(type==='offer'?'O':'A');
+  let raw=String(text);try{if(/%[0-9A-F]{2}/i.test(raw))raw=decodeURIComponent(raw)}catch(e){}
+  const s=raw.replace(/\s+/g,''),tag='WY'+(type==='offer'?'O':'A');
   const at=s.indexOf(tag);if(at<0)throw Error(type==='offer'?'That is not an invite code.':'That is not a reply code.');
   try{return {type,sdp:new TextDecoder().decode(await pipe(Uint8Array.from(atob(s.slice(at+3)),c=>c.charCodeAt(0)),DecompressionStream))}}
   catch(e){throw Error('The code is incomplete. Copy all of it.')}
 }
-function codeBox(value){
-  const box=h('textarea',{rows:4,value:value||'',readOnly:!!value,ariaLabel:value?'Your code':'Paste code here',placeholder:value?'':'PASTE CODE HERE'});
-  if(!value)return [box];
-  const b=button('Copy code',async()=>{
-    try{await navigator.clipboard.writeText(value)}catch(e){box.select();document.execCommand('copy')}
-    b.textContent='Copied';
-  });
-  return [box,b];
+const onWeb=()=>typeof location!=='undefined'&&/^https?:$/.test(location.protocol);
+const linkFor=(kind,value)=>location.href.split('#')[0]+'#'+kind+'='+encodeURIComponent(value);
+async function copyText(text){
+  try{await navigator.clipboard.writeText(text);return true}catch(e){}
+  const t=h('textarea',{value:text});document.body.append(t);t.select();
+  const ok=document.execCommand('copy');t.remove();return ok;
+}
+// the phone's share sheet when it has one, plus a plain copy button
+function sendButtons(label,text){
+  const copy=button('Copy',async()=>{const ok=await copyText(text);copy.textContent=ok?'Copied ✓':'Copy failed'},'alt');
+  if(!navigator.share)return [copy];
+  return [button(label,async()=>{try{await navigator.share({text})}catch(e){if(e.name!=='AbortError'){await copyText(text);toast('Copied. Paste it in your chat.')}}}),copy];
+}
+// one tap: use what is in the box, otherwise read the clipboard
+function pasteBox(label,say,use){
+  const box=h('textarea',{rows:2,ariaLabel:'Paste code here',placeholder:'…or long-press here to paste'});
+  let busy=false;
+  const go=h('button',{textContent:label});
+  go.onclick=async()=>{
+    if(busy)return;busy=true;
+    try{
+      let text=box.value.trim();
+      if(!text)try{text=(await navigator.clipboard.readText()).trim()}catch(e){}
+      if(!text)throw Error('Nothing to paste. Long-press the box below and choose Paste.');
+      say.textContent='Working…';await use(text);
+    }catch(e){say.textContent=e.message}
+    busy=false;
+  };
+  return [go,box,say];
 }
 function watch(n,pc){
   pc.addEventListener('connectionstatechange',()=>{if(net===n&&!n.connected&&pc.connectionState==='failed')abandon('Could not connect. Try the same Wi-Fi or hotspot, then make a new invite.')});
 }
 const directNet=host=>{leave();const n=net=newNet(host);n.manual=true;n.code='DIRECT';return n};
 async function directHost(){
-  const n=directNet(true);panel('Invite',note('Creating your invite…'),back());
+  const n=directNet(true);panel('Invite a friend',note('Creating your invite…'),back());
   try{
     const pc=makePeer(n);watch(n,pc);
     wire(n,pc.createDataChannel('ctl'));wire(n,pc.createDataChannel('st',{ordered:false,maxRetransmits:0}));
     await pc.setLocalDescription(await pc.createOffer());await gathered(pc);
     const invite=await pack(pc.localDescription);if(net!==n)return;
-    const [reply]=codeBox(),say=note('');
-    panel('Invite',note('1. Send this code to your friend.'),...codeBox(invite),note('2. Paste the reply code they send back.'),reply,
-      button('Connect',async()=>{
-        try{
-          if(!pc.remoteDescription)await pc.setRemoteDescription(await unpack(reply.value,'answer'));
-          say.textContent='Connecting…';
-          setTimeout(()=>{if(net===n&&!n.connected)abandon('Could not connect. Try the same Wi-Fi or hotspot, then make a new invite.')},15e3);
-        }catch(e){say.textContent=e.message}
-      }),say,back());
+    const text=onWeb()?'Race me in Wreck Yard! Open this, then send me back the reply:\n'+linkFor('invite',invite):invite;
+    const paste=pasteBox('Paste reply & connect',note(''),async value=>{
+      if(!pc.remoteDescription)await pc.setRemoteDescription(await unpack(value,'answer'));
+      setTimeout(()=>{if(net===n&&!n.connected)abandon('Could not connect. Try the same Wi-Fi or hotspot, then make a new invite.')},15e3);
+    });
+    panel('Invite a friend',h('p',{className:'step',textContent:'Step 1: send the invite'}),...sendButtons('Share invite',text),
+      h('p',{className:'step',textContent:'Step 2: copy their reply, come back here'}),...paste,back());
   }catch(e){if(net===n)abandon(e.message)}
 }
-function directJoin(){
-  leave();const [offer]=codeBox(),say=note('');
-  panel('Join',note('Paste the invite code from your friend.'),offer,button('Make reply code',async()=>{
-    try{
-      const desc=await unpack(offer.value,'offer');
-      const n=directNet(false),pc=makePeer(n);watch(n,pc);
-      pc.ondatachannel=e=>wire(n,e.channel);
-      await pc.setRemoteDescription(desc);await pc.setLocalDescription(await pc.createAnswer());await gathered(pc);
-      const reply=await pack(pc.localDescription);if(net!==n||n.connected)return;
-      panel('Reply',note('Send this code back to your friend, then keep this screen open.'),...codeBox(reply),back());
-    }catch(e){say.textContent=e.message}
-  }),say,back());
+function directJoin(invite){
+  leave();const say=note('');
+  const answer=async value=>{
+    const desc=await unpack(value,'offer');
+    const n=directNet(false),pc=makePeer(n);watch(n,pc);
+    pc.ondatachannel=e=>wire(n,e.channel);
+    await pc.setRemoteDescription(desc);await pc.setLocalDescription(await pc.createAnswer());await gathered(pc);
+    const reply=await pack(pc.localDescription);if(net!==n||n.connected)return;
+    panel('Almost there',h('p',{className:'step',textContent:'Send this reply to your friend'}),
+      ...sendButtons('Share reply',onWeb()?'My Wreck Yard reply. Copy this whole message, then tap "Paste reply & connect":\n'+reply:reply),
+      note('Keep this page open. You join automatically once they paste it.'),back());
+  };
+  if(typeof invite==='string'){
+    panel('Joining',note('Creating your reply…'),back());
+    return answer(invite).catch(e=>abandon(e.message));
+  }
+  panel('Join a friend',note('Copy the invite your friend sent, then tap the button.'),...pasteBox('Paste invite',say,answer),back());
 }
-$('quit').onclick=()=>abandon('You left the match.');
+let leaveArmed=0;
+function resetQuit(){clearTimeout(leaveArmed);leaveArmed=0;$('quit').textContent='Leave'}
+// two taps: the button sits where a thumb often starts a steering drag
+$('quit').onclick=()=>{
+  if(leaveArmed){resetQuit();return abandon('You left the match.')}
+  $('quit').textContent='Tap again to leave';leaveArmed=setTimeout(resetQuit,2500);
+};
 
 function setupMatch(n,list){
   players=list.map((l,i)=>makeDriver(i,l));
@@ -1025,7 +1063,7 @@ function panel(title,...kids){
   $('panel').hidden=false;$('panel').replaceChildren(h('h2',{textContent:title}),...kids.filter(Boolean));
 }
 function home(){for(const id of ['msg','go','nav','title'])$(id).hidden=false;$('panel').hidden=true}
-const back=()=>button('Back',()=>{if(net)leave();home()});
+const back=()=>button('Back',()=>{if(net)leave();home()},'alt');
 if(CFG.server)$('nav').append(button('Ranked run',()=>serverRoom({t:'create',mode:'solo'},'Ranked run')));
 $('nav').append(button('Multiplayer',multiplayer),button('Leaderboard',()=>board(0)),button('Garage',garage),button('Driver perks',perkMenu));
 function garage(){
@@ -1051,35 +1089,44 @@ function perkMenu(){
   }),back());
 }
 function multiplayer(){
-  const direct=[button('Invite a friend',directHost),button('I have an invite',directJoin)];
-  if(!CFG.server&&!configured()&&!window.WY_SIGNAL)return panel('Multiplayer',note('Two players, no account needed. You swap two codes (WhatsApp, SMS or any chat).'),...direct,back());
-  const input=h('input',{placeholder:'ROOM CODE',maxLength:6,autocapitalize:'characters',autocomplete:'off',ariaLabel:'Room code'});
-  panel('Multiplayer',note('Internet play between two devices ('+(CFG.server?'through the game server':'WebRTC')+', not Bluetooth).'),button('Create room',createRoom),input,button('Join room',()=>joinRoom(input.value)),back());
+  const direct=()=>[button('Invite a friend',directHost),button('Join a friend',()=>directJoin(),'alt')];
+  if(!CFG.server&&!configured()&&!window.WY_SIGNAL)return panel('Multiplayer',note('Two players, no account. One sends an invite, the other sends a reply.'),...direct(),back());
+  const clean=v=>(v.split('room=').pop()).toUpperCase().replace(/[^A-Z0-9]/g,'').slice(0,6);
+  const input=h('input',{placeholder:'ROOM CODE',autocapitalize:'characters',autocomplete:'off',enterKeyHint:'go',ariaLabel:'Room code'});
+  const join=button('Join room',()=>joinRoom(input.value),'alt');join.disabled=true;
+  input.oninput=()=>{input.value=clean(input.value);join.disabled=input.value.length!==6};
+  input.onkeydown=e=>{if(e.key==='Enter'&&!join.disabled)joinRoom(input.value)};
+  panel('Multiplayer',button('Create room',createRoom),h('p',{className:'step',textContent:'Or join a friend'}),input,join,back());
 }
 function lobby(message){
   const n=net;if(!n||run)return;
   $('menu').style.display='flex';
   const boss=n.server?n.slot===0:n.host;
-  const modes=h('div',{className:'row'},...[['coop','Co-op'],['pvp','Versus']].map(([k,label])=>{
-    const b=button(label,()=>{n.mode=k;n.send({t:n.server?'mode':'lobby',mode:k,name:myName()});lobby()},n.mode===k?'on':'');
-    b.disabled=!boss;return b;
-  }));
-  const start_=button('Start match',startMatch);start_.disabled=!(n.connected&&n.peer);
+  const ready=!!(n.connected&&(n.peer||!boss));
+  const modeName=n.mode==='pvp'?'Versus':'Co-op';
+  const modes=boss?h('div',{className:'row'},...[['coop','Co-op'],['pvp','Versus']].map(([k,label])=>
+    button(label,()=>{n.mode=k;n.send({t:n.server?'mode':'lobby',mode:k,name:myName()});lobby()},n.mode===k?'on':'alt'))):h('p',{className:'step',textContent:'Mode: '+modeName});
+  const start_=button(ready?'Start match':'Waiting for player 2…',startMatch);start_.disabled=!ready;
+  const invite=boss&&!ready&&!n.manual;
   panel('Lobby',
     message?note(message):null,
     n.manual?null:h('div',{className:'code',textContent:n.code}),
-    note(boss?(n.peer||n.host&&n.connected?'Player 2 connected: '+(n.peer?n.peer.name:'…'):'Share this code. Waiting for player 2. Keep this screen open.'):'Connected to '+(n.hostName||'host')+'. Waiting for them to start.'),
+    ...(invite?sendButtons('Share invite','Join my Wreck Yard room '+n.code+(onWeb()?':\n'+linkFor('room',n.code):'')):[]),
+    note(boss?(ready?'✓ '+((n.peer&&n.peer.name)||'Player 2')+' is in. Pick a mode and start.':'Keep this screen open.'):'✓ Connected to '+(n.hostName||'host')+'. Waiting for them to start.'),
     modes,
     note(n.mode==='pvp'?'Fight each other. AI cars stay in the arena.':'Survive the waves together.'),
     configured()&&!session?note('Sign in under Leaderboard before creating a room if you want results ranked.'):null,
-    boss?start_:null,back());
+    boss?start_:null,button('Leave room',()=>{leave();home()},'alt'));
 }
 let resultNote=null;
-function backToLobby(){ // show the result first, then offer the room again
+function backToLobby(){ // show the result first, then offer a rematch
   $('go').hidden=true;$('nav').hidden=true;
-  if(net.mode==='solo'){$('panel').hidden=false;$('panel').replaceChildren(button('Run again',()=>net.send({t:'start'})),button('Menu',()=>abandon('')));$('title').hidden=$('msg').hidden=false;return}
-  $('panel').hidden=false;$('panel').replaceChildren(button('Back to lobby',()=>{$('title').textContent='Wreck Yard';lobby()}),button('Leave room',()=>abandon('')));
-  $('title').hidden=$('msg').hidden=false;
+  const show=(...kids)=>{$('panel').hidden=false;$('panel').replaceChildren(...kids);$('title').hidden=$('msg').hidden=false};
+  const leaveBtn=button('Leave room',()=>abandon(''),'alt');
+  if(net.mode==='solo')return show(button('Run again',()=>net.send({t:'start'})),button('Menu',()=>abandon(''),'alt'));
+  const boss=net.server?net.slot===0:net.host, toLobby=()=>{$('title').textContent='Wreck Yard';lobby()};
+  if(boss)show(button('Rematch',startMatch),button('Change mode',toLobby,'alt'),leaveBtn);
+  else show(note('Waiting for the host to start a rematch…'),button('Back to lobby',toLobby,'alt'),leaveBtn);
 }
 const BOARDS=[['Wreck Masters','wins','Wins'],['Demolition Experts','kills','Elims'],['Survival Kings','best_wave','Wave'],['Arena Legends','best_score','Score'],['Multiplayer Champions','pvp_wins','PvP']];
 let boardView=0;
@@ -1122,6 +1169,20 @@ function account(i){
   };
   return h('div',{className:'row'},name,mail,pass,button('Sign in',()=>go(false)),button('Create account',()=>go(true)),say);
 }
+// opening a shared link goes straight to the join screen
+function fromLink(){
+  if(typeof location==='undefined')return;
+  const m=/^#(room|invite)=(.+)$/.exec(location.hash||'');if(!m||run||net)return;
+  let value;try{value=decodeURIComponent(m[2])}catch(e){return}
+  try{history.replaceState(null,'',location.pathname+location.search)}catch(e){}
+  const room=m[1]==='room';
+  if(room&&!CFG.server&&!configured()&&!window.WY_SIGNAL)return;
+  $('menu').style.display='flex';
+  panel("You're invited",note(room?'Room '+value.slice(0,6).toUpperCase():'A friend wants to play.'),
+    button('Join game',()=>room?joinRoom(value):directJoin(value)),button('Main menu',home,'alt'));
+}
+addEventListener('hashchange',fromLink);
+fromLink();
 requestAnimationFrame(loop);
 </script>
 </body>
