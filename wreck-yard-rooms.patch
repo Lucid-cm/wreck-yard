@@ -1,0 +1,139 @@
+diff --git a/wreck-yard.html b/wreck-yard.html
+index 5b61512..d1b6d44 100644
+--- a/wreck-yard.html
++++ b/wreck-yard.html
+@@ -15,6 +15,7 @@ WITHOUT A SERVER (works from this file alone: single player, direct-connect mult
+  2. SQL Editor: paste everything between BEGIN SQL and END SQL below, run it once.
+  3. Copy the project URL and publishable (anon) key into CFG, near the start of the second script.
+  4. Realtime settings: public channel access must be allowed (used for room-code signaling).
++    Without Supabase, room codes use the public relay in CFG.relay (no sign-up, no uptime promise).
+  5. Host this file on any https static host. Both players open the same address.\n    For sign-up emails, set Authentication > URL Configuration > Site URL to that address.
+ 
+ CHANGE RECORD
+@@ -403,6 +404,7 @@ function loop(t){
+ /* ===== SETUP: fill these two in to switch on Multiplayer and Leaderboard ===== */
+ const CFG={url:'',   // e.g. 'https://abcdxyz.supabase.co' (no trailing slash)
+   key:'',            // publishable / anon key ONLY. Never the service_role or secret key.
++  relay:'wss://broker.emqx.io:8084/mqtt', // free public relay for room codes when Supabase is not set up
+   server:'',         // game server address. Leave empty: server.js fills it in when it serves this page.
+   ice:[{urls:'stun:stun.l.google.com:19302'}]  // add a TURN server here if some networks cannot connect
+ };
+@@ -707,7 +709,43 @@ function realtimeSignal(code,onMsg){
+     open();setTimeout(()=>fail(Error('Signaling timed out')),10e3);
+   });
+ }
+-const signal=(code,fn)=>(window.WY_SIGNAL||realtimeSignal)(code,fn);
++/* Room codes with no account: a tiny MQTT client on a public relay. Only connection setup passes through it. */
++function relaySignal(code,onMsg){
++  const enc=new TextEncoder(),dec=new TextDecoder(),topic='wreckyard/v2/'+code;
++  const str=t=>{const b=enc.encode(t);return [b.length>>8,b.length&255,...b]};
++  const packet=(type,body)=>{const len=[];let n=body.length;do{let d=n%128;n=Math.floor(n/128);len.push(n?d|128:d)}while(n);return new Uint8Array([type,...len,...body])};
++  let ws,beat,closed=false,joined=false,buf=[],queue=[];
++  const push=m=>ws.send(packet(0x30,[...str(topic),...enc.encode(JSON.stringify(m))]));
++  return new Promise((ok,fail)=>{
++    const open=()=>{
++      ws=new WebSocket(CFG.relay,'mqtt');ws.binaryType='arraybuffer';buf=[];
++      ws.onopen=()=>ws.send(packet(0x10,[...str('MQTT'),4,2,0,60,...str('wy'+rand(10))]));
++      ws.onmessage=e=>{
++        for(const x of new Uint8Array(e.data))buf.push(x);
++        for(;;){
++          let len=0,mul=1,i=1,d;
++          do{if(i>=buf.length)return;d=buf[i++];len+=(d&127)*mul;mul*=128}while(d&128);
++          if(buf.length<i+len)return;
++          const type=buf[0]>>4,body=buf.slice(i,i+len);buf=buf.slice(i+len);
++          if(type===2){if(body[1])return fail(Error('The relay refused the connection'));ws.send(packet(0x82,[0,1,...str(topic),0]))}
++          else if(type===9){
++            joined=true;clearInterval(beat);beat=setInterval(()=>ws.send(new Uint8Array([0xc0,0])),25e3);
++            queue.splice(0).forEach(push);
++            ok({send:x=>joined&&ws.readyState===1?push(x):queue.push(x),close(){closed=true;clearInterval(beat);ws.close()}});
++          }else if(type===3){
++            let m;try{m=JSON.parse(dec.decode(new Uint8Array(body.slice(2+(body[0]<<8|body[1])))))}catch(x){continue}
++            onMsg(m);
++          }
++        }
++      };
++      // reopen after the phone sleeps or switches app
++      let was=false;
++      ws.onclose=()=>{clearInterval(beat);was=was||joined;joined=false;if(closed)return;if(was)setTimeout(open,1500);else fail(Error('Cannot reach the room-code relay'))};
++    };
++    open();setTimeout(()=>fail(Error('The room-code relay timed out')),10e3);
++  });
++}
++const signal=(code,fn)=>(window.WY_SIGNAL||(configured()?realtimeSignal:relaySignal))(code,fn);
+ 
+ const newNet=host=>({host,mode:'coop',code:'',id:rand(12),events:[],snaps:[],acc:0,seq:0,seen:0,paused:false,connected:false,peer:null,guest:null,
+   send(m){const c=this.ctl;if(c&&c.readyState==='open')c.send(JSON.stringify(m))},
+@@ -788,12 +826,12 @@ function serverRoom(hello,label){
+   panel(label,note('Contacting the game server…'),button('Cancel',()=>abandon('')));
+   connect(n,hello);
+ }
+-async function createRoom(){
++async function createRoom(reuse){
+   if(CFG.server)return serverRoom({t:'create',mode:'coop'},'Creating room');
+   leave();const n=net=newNet(true);panel('Creating room',note('Contacting signaling…'));
+   try{
+     for(let tries=0;tries<4;tries++){
+-      let taken=false,probing=true;const code=rand(6);
++      let taken=false,probing=true;const code=tries===0&&typeof reuse==='string'?reuse:rand(6);
+       const sig=await signal(code,async m=>{
+         if(net!==n||!m||m.from===n.id)return;
+         if(m.k==='taken'&&m.to===n.id&&probing)taken=true;
+@@ -816,7 +854,7 @@ async function createRoom(){
+       if(net!==n)return sig.close();
+       n.sig=sig;sig.send({k:'probe',from:n.id});await sleep(700);probing=false;
+       if(net!==n)return;
+-      if(!taken){n.code=code;expire(n);return lobby()}
++      if(!taken){n.code=code;expire(n);store.set('room',{code,at:Date.now()});return lobby()}
+       sig.close();
+     }
+     throw Error('No free room code. Try again.');
+@@ -826,7 +864,7 @@ function knock(n){
+   clearInterval(n.joiner);let count=0;
+   const go=()=>{
+     if(net!==n)return clearInterval(n.joiner);
+-    if(++count>10&&!n.paused)return abandon('No room answered that code.');
++    if(++count>30&&!n.paused)return abandon('No room answered that code.');
+     n.sig.send({k:'join',from:n.id});
+   };
+   n.joiner=setInterval(go,2000);go();
+@@ -1178,14 +1216,20 @@ function perkMenu(){
+   }),back());
+ }
+ function multiplayer(){
+-  const direct=()=>[button('Invite a friend',directHost),button('Join a friend',()=>directJoin(),'alt')];
+-  if(!CFG.server&&!configured()&&!window.WY_SIGNAL)return panel('Multiplayer',note('Two players, no account. One sends an invite, the other sends a reply.'),...direct(),back());
+   const clean=v=>(v.split('room=').pop()).toUpperCase().replace(/[^A-Z0-9]/g,'').slice(0,6);
+   const input=h('input',{placeholder:'ROOM CODE',autocapitalize:'characters',autocomplete:'off',enterKeyHint:'go',ariaLabel:'Room code'});
+   const join=button('Join room',()=>joinRoom(input.value),'alt');join.disabled=true;
+   input.oninput=()=>{input.value=clean(input.value);join.disabled=input.value.length!==6};
+   input.onkeydown=e=>{if(e.key==='Enter'&&!join.disabled)joinRoom(input.value)};
+-  panel('Multiplayer',button('Create room',createRoom),h('p',{className:'step',textContent:'Or join a friend'}),input,join,back());
++  const last=store.get('room',null),again=!CFG.server&&last&&Date.now()-last.at<ROOM_TTL;
++  panel('Multiplayer',
++    again?button('Reopen room '+last.code,()=>createRoom(last.code)):null,
++    button('Create room',createRoom,again?'alt':''),h('p',{className:'step',textContent:'Or type your friend\'s code'}),input,join,
++    CFG.server?null:button('Room codes not working?',inviteMenu,'alt'),back());
++}
++function inviteMenu(){
++  panel('Invite codes',note('Backup method with no relay. You copy and send two long codes.'),
++    button('Invite a friend',directHost),button('Join a friend',()=>directJoin(),'alt'),back());
+ }
+ function lobby(message){
+   const n=net;if(!n||run)return;
+@@ -1201,7 +1245,7 @@ function lobby(message){
+     message?note(message):null,
+     n.manual?null:h('div',{className:'code',textContent:n.code}),
+     ...(invite?sendButtons('Share invite','Join my Wreck Yard room '+n.code+(onWeb()?':\n'+linkFor('room',n.code):'')):[]),
+-    note(boss?(ready?'✓ '+((n.peer&&n.peer.name)||'Player 2')+' is in. Pick a mode and start.':'Keep this screen open.'):'✓ Connected to '+(n.hostName||'host')+'. Waiting for them to start.'),
++    note(boss?(ready?'✓ '+((n.peer&&n.peer.name)||'Player 2')+' is in. Pick a mode and start.':'Tell your friend this code. They tap Multiplayer and type it.'):'✓ Connected to '+(n.hostName||'host')+'. Waiting for them to start.'),
+     modes,
+     note(n.mode==='pvp'?'Fight each other. AI cars stay in the arena.':'Survive the waves together.'),
+     configured()&&!session?note('Sign in under Leaderboard before creating a room if you want results ranked.'):null,
+@@ -1265,7 +1309,6 @@ function fromLink(){
+   let value;try{value=decodeURIComponent(m[2])}catch(e){return}
+   try{history.replaceState(null,'',location.pathname+location.search)}catch(e){}
+   const room=m[1]==='room';
+-  if(room&&!CFG.server&&!configured()&&!window.WY_SIGNAL)return;
+   $('menu').style.display='flex';
+   panel("You're invited",note(room?'Room '+value.slice(0,6).toUpperCase():'A friend wants to play.'),
+     button('Join game',()=>room?joinRoom(value):directJoin(value)),button('Main menu',home,'alt'));
